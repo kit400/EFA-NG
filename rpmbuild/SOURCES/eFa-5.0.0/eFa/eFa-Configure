@@ -92,7 +92,7 @@ efa_is_new_in() {
 
 efa_new_badge() {
   if efa_is_new_in "$1"; then
-    printf " ${green}${bold}[NEW]${clean}"
+    printf " \E[1;30;42m NEW \E[00m"
   fi
 }
 
@@ -392,7 +392,7 @@ show_modern_menu() {
   echo ""
   local mail_item_modern="  7) Mail Settings (Domains/SASL) "
   if efa_is_new_in "6.0.11"; then
-    mail_item_modern="  7) Mail Settings / SASL ${green}${bold}[NEW]${clean}   "
+    mail_item_modern="  7) Mail Settings / SASL \E[1;30;42m NEW \E[00m   "
   fi
   echo -e " ${bold}┌─ SYSTEM & NETWORK ───────────────┐  ┌─ MAIL & FILTERING ───────────────┐${clean}"
   echo -e " ${bold}│${clean}  1) Shell Access (Bash)          ${bold}│  │${clean}  6) MailWatch Settings           ${bold}│${clean}"
@@ -433,7 +433,7 @@ show_classic_menu() {
   echo -e "5) Tunables                           15) Let's Encrypt"
   local mail_item_classic="7) Mail Settings / SASL               "
   if efa_is_new_in "6.0.11"; then
-    mail_item_classic="7) Mail Settings / SASL ${green}${bold}[NEW]${clean}         "
+    mail_item_classic="7) Mail Settings / SASL \E[1;30;42m NEW \E[00m         "
   fi
   echo -e "6) MailWatch Settings                 16) DKIM and DMARC"
   echo -e "${mail_item_classic}17) Webmin"
