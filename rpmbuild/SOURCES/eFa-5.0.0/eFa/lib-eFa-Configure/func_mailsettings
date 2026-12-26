@@ -14,7 +14,7 @@ func_mail-settings(){
       echo -e "3) Admin Email"
       echo -e "4) Transport settings"
       echo -e "5) Automated recipient verification"
-      echo -e "6) SASL Authentication & User Management"
+      echo -e "6) SASL Authentication & User Management$(efa_new_badge '6.0.11')"
       echo -e ""
       echo -e "e) Return to main menu"
       echo -e ""

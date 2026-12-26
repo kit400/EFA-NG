@@ -84,6 +84,18 @@ eFaVERSION="$(head -n 1 /etc/eFa-Version 2>/dev/null || echo '6.0.6')"
 trap '' SIGINT SIGQUIT SIGTSTP
 
 # Helper functions
+efa_is_new_in() {
+  local intro="$1"
+  local cur="${eFaVERSION%%-*}"
+  [[ "$cur" == "$intro" ]]
+}
+
+efa_new_badge() {
+  if efa_is_new_in "$1"; then
+    printf " ${green}${bold}[NEW]${clean}"
+  fi
+}
+
 pause(){
   read -p "Press [Enter] key to continue..." fackEnterKey || exit 0
 }
@@ -378,9 +390,13 @@ show_modern_menu() {
   echo -e " ${cyan}│${clean}   Backup : [$b_bk]       Maintenance: [$b_maint]       PHP-FPM: [$b_phpfpm]   ${cyan}│${clean}"
   echo -e " ${cyan}└────────────────────────────────────────────────────────────────────────┘${clean}"
   echo ""
+  local mail_item_modern="  7) Mail Settings (Domains/SASL) "
+  if efa_is_new_in "6.0.11"; then
+    mail_item_modern="  7) Mail Settings / SASL ${green}${bold}[NEW]${clean}   "
+  fi
   echo -e " ${bold}┌─ SYSTEM & NETWORK ───────────────┐  ┌─ MAIL & FILTERING ───────────────┐${clean}"
   echo -e " ${bold}│${clean}  1) Shell Access (Bash)          ${bold}│  │${clean}  6) MailWatch Settings           ${bold}│${clean}"
-  echo -e " ${bold}│${clean}  2) Reboot System                ${bold}│  │${clean}  7) Mail Settings (Domains/Relay)${bold}│${clean}"
+  echo -e " ${bold}│${clean}  2) Reboot System                ${bold}│  │${clean}${mail_item_modern}${bold}│${clean}"
   echo -e " ${bold}│${clean}  3) Halt / Power Off             ${bold}│  │${clean}  8) Spam Filter Settings         ${bold}│${clean}"
   echo -e " ${bold}│${clean}  4) IP & DNS Settings            ${bold}│  │${clean} 11) Virus & Clean Delivery       ${bold}│${clean}"
   echo -e " ${bold}│${clean}  5) System Tunables              ${bold}│  │${clean} 16) DKIM and DMARC Wizard        ${bold}│${clean}"
@@ -415,8 +431,12 @@ show_classic_menu() {
   echo -e "3) Halt system                        13) Update Now"
   echo -e "4) IP Settings                        14) Maintenance Mode"
   echo -e "5) Tunables                           15) Let's Encrypt"
+  local mail_item_classic="7) Mail Settings / SASL               "
+  if efa_is_new_in "6.0.11"; then
+    mail_item_classic="7) Mail Settings / SASL ${green}${bold}[NEW]${clean}         "
+  fi
   echo -e "6) MailWatch Settings                 16) DKIM and DMARC"
-  echo -e "7) Mail Settings                      17) Webmin"
+  echo -e "${mail_item_classic}17) Webmin"
   echo -e "8) Spam Settings                      18) Fail2Ban"
   echo -e "9) MariaDB Recovery                   19) Auto-Backup settings"
   echo -e "                                      20) Firewall & Access Control"
@@ -438,6 +458,10 @@ func_tui_menu() {
     return 0
   fi
 
+  local mail_item_tui="Mail Settings (Relay/Domains/SASL)"
+  if efa_is_new_in "6.0.11"; then
+    mail_item_tui="Mail Settings (Relay/Domains/SASL) [NEW]"
+  fi
   while true; do
     CHOICE=$(whiptail --title "EFA-NG Configuration Console" \
       --backtitle "EFA-NG Project (https://efa-ng.space.ua | Support: https://t.me/EFA_NG)" \
@@ -448,7 +472,7 @@ func_tui_menu() {
       "4"  "IP & DNS Settings" \
       "5"  "System Tunables (Threads)" \
       "6"  "MailWatch Settings" \
-      "7"  "Mail Settings (Relay/Domains)" \
+      "7"  "$mail_item_tui" \
       "8"  "Spam Filter Settings" \
       "9"  "MariaDB Database Recovery" \
       "10" "Apache & HTTPS Settings" \
