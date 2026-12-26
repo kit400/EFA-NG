@@ -14,10 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **`eFa-Configure` Menu**: New *Mail Settings → 6) SASL Authentication & User Management* menu supporting listing, adding (with auto-generated strong passwords), password updates, enabling/disabling, deleting, `doveadm auth test` diagnostics, inbound policy toggles, and outbound smarthost SASL configuration.
   - **MailWatch-NG Web UI (`sasl.php`)**: New Admin-only *Tools and Links → SASL Authentication & Users* page featuring live runtime status cards, virtual user CRUD with Web Crypto strong password generator, inbound SASL toggles, and outbound smarthost SASL (`lmdb:/etc/postfix/sasl_passwd`, `0600 root:root`).
   - **Privilege Separation & SELinux Enforcing**: Uses `systemd` path activation (`efa-sasl-apply.path` / `efa-sasl-apply.service`) watching `/var/lib/httpd/efa-sasl.pending.json` (`0600`, immediately deleted on read) with zero `sudo` for Apache and password-free runtime status output.
+- **Version-Aware `NEW` Menu Badges (`MailWatch-NG` & `eFa-Configure`)**:
+  - Newly introduced menu items in each release are automatically highlighted with a color-coded **`NEW`** badge (`mw_new_badge()` in MailWatch-NG and `efa_new_badge()` in `eFa-Configure` across Modern, Classic, and TUI modes), automatically clearing on the next version upgrade.
 
 ### Fixed
 - **SELinux Policy (`eFa10.te` v1.0.36)**:
   - Added minimal `allow init_t httpd_var_lib_t:file { getattr read open watch };` rule for `systemd` `PathExists=` watchers (`efa-sasl-apply.path`, `efa-dnsbl-apply.path`), eliminating AVC denials under SELinux `Enforcing`.
+- **MailWatch-NG CSS Cache-Busting & Native SVG Icons (`functions.php`, `other.php`, `style.css`)**:
+  - Updated `style.css` cache-buster query string to include `version + filesize + filemtime`, resolving stale browser CSS caused by RPM `SOURCE_DATE_EPOCH` timestamp clamping.
+  - Added native inline SVG `telegram` and `globe` icons in `mw_icon()`, fixing the missing Telegram channel icon in *Tools and Links* (`other.php`).
 - **Update Notification Version Sync (`functions.php`, `notifications.inc.php`, `MailWatch.spec`)**:
   - Synchronized `mailwatch_version()` with the packaged release version (`6.0.11`) and auto-deactivated stale release banners once upgraded so up-to-date systems no longer display a false *"Update Available"* notice.
 
