@@ -21,7 +21,7 @@
 
 Name:      eFa
 Summary:   eFa Maintenance rpm
-Version: 6.0.10
+Version: 6.0.11
 Release:   %{releasenum}.eFa%{?dist}
 Group:     Applications/System
 URL:       https://efa-ng.space.ua
@@ -434,9 +434,12 @@ mv eFa/lib-eFa-Configure/* $RPM_BUILD_ROOT%{_localstatedir}/eFa/lib/eFa-Configur
 mv eFa/eFa-Configure $RPM_BUILD_ROOT%{_sbindir}
 [ -f eFa/eFa-Firewall ] && mv eFa/eFa-Firewall $RPM_BUILD_ROOT%{_sbindir}
 [ -f eFa/eFa-DNSBL ] && mv eFa/eFa-DNSBL $RPM_BUILD_ROOT%{_sbindir}
+[ -f eFa/eFa-SASL ] && mv eFa/eFa-SASL $RPM_BUILD_ROOT%{_sbindir}
 mkdir -p $RPM_BUILD_ROOT%{_unitdir}
 [ -f eFa/efa-dnsbl-apply.path ] && mv eFa/efa-dnsbl-apply.path $RPM_BUILD_ROOT%{_unitdir}/efa-dnsbl-apply.path
 [ -f eFa/efa-dnsbl-apply.service ] && mv eFa/efa-dnsbl-apply.service $RPM_BUILD_ROOT%{_unitdir}/efa-dnsbl-apply.service
+[ -f eFa/efa-sasl-apply.path ] && mv eFa/efa-sasl-apply.path $RPM_BUILD_ROOT%{_unitdir}/efa-sasl-apply.path
+[ -f eFa/efa-sasl-apply.service ] && mv eFa/efa-sasl-apply.service $RPM_BUILD_ROOT%{_unitdir}/efa-sasl-apply.service
 mkdir -p $RPM_BUILD_ROOT%{_sysconfdir}/eFa
 [ -f eFa/firewall.conf.default ] && mv eFa/firewall.conf.default $RPM_BUILD_ROOT%{_sysconfdir}/eFa/firewall.conf.default
 
@@ -526,6 +529,16 @@ if [ "$1" = "1" ]; then
             fi
         fi
 
+        if [ -x %{_sbindir}/eFa-DNSBL ]; then
+            %{_sbindir}/eFa-DNSBL --init-defaults >/dev/null 2>&1 || true
+        fi
+        if [ -x %{_sbindir}/eFa-SASL ]; then
+            %{_sbindir}/eFa-SASL --init-defaults >/dev/null 2>&1 || true
+        fi
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable --now efa-dnsbl-apply.path >/dev/null 2>&1 || true
+        systemctl enable --now efa-sasl-apply.path >/dev/null 2>&1 || true
+
         echo "Build completed!"
     fi
 fi
@@ -568,8 +581,11 @@ rm -rf $RPM_BUILD_ROOT
 %attr(0755, root, root) %{_sbindir}/eFa-Configure
 %attr(0755, root, root) %{_sbindir}/eFa-Firewall
 %attr(0755, root, root) %{_sbindir}/eFa-DNSBL
+%attr(0755, root, root) %{_sbindir}/eFa-SASL
 %attr(0644, root, root) %{_unitdir}/efa-dnsbl-apply.path
 %attr(0644, root, root) %{_unitdir}/efa-dnsbl-apply.service
+%attr(0644, root, root) %{_unitdir}/efa-sasl-apply.path
+%attr(0644, root, root) %{_unitdir}/efa-sasl-apply.service
 %config(noreplace) %attr(0640, root, root) %{_sysconfdir}/eFa/firewall.conf.default
 %attr(0755, root, root) %{_sbindir}/eFa-Monitor-cron
 %config(noreplace) %{_sysconfdir}/sysconfig/eFa-Monitor

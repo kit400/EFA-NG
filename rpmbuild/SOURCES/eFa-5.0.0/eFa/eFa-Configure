@@ -57,6 +57,7 @@ shopt -s extglob
 . /var/eFa/lib/eFa-Configure/func_asksigrules
 . /var/eFa/lib/eFa-Configure/func_trustednetworks
 . /var/eFa/lib/eFa-Configure/func_firewall
+. /var/eFa/lib/eFa-Configure/func_sasl
 
 # Configuration & UI mode
 CONFIG_FILE="/etc/eFa/eFa-Configure.conf"

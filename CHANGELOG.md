@@ -5,6 +5,22 @@ All notable changes to the EFA-NG (Email Filter Appliance - Next Generation) pro
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.0.11] - 2026-12-26
+
+### Added
+- **Built-in SASL Authentication & Virtual User Management (`/usr/sbin/eFa-SASL`, `eFa-Configure`, MailWatch-NG `sasl.php`)**:
+  - **Auth-Only Dovecot Virtual Users**: Isolated `SHA512-CRYPT` credentials in `/etc/dovecot/efa-sasl-users` (`0640 root:dovecot`) with system PAM authentication disabled (`auth-system.conf.ext`) and zero IMAP/POP3 TCP ports opened (`protocols = none`, UNIX auth socket `/var/spool/postfix/private/auth` only).
+  - **Submission Port 587/TLS & Optional Port 25 SASL**: One-click toggle for Postfix Submission (`587`) enforcing mandatory STARTTLS before authentication (`smtpd_tls_security_level=encrypt`), optional `reject_sender_login_mismatch` via `lmdb:/etc/postfix/sasl_sender_login`, and optional legacy Port 25 SASL.
+  - **`eFa-Configure` Menu**: New *Mail Settings → 6) SASL Authentication & User Management* menu supporting listing, adding (with auto-generated strong passwords), password updates, enabling/disabling, deleting, `doveadm auth test` diagnostics, inbound policy toggles, and outbound smarthost SASL configuration.
+  - **MailWatch-NG Web UI (`sasl.php`)**: New Admin-only *Tools and Links → SASL Authentication & Users* page featuring live runtime status cards, virtual user CRUD with Web Crypto strong password generator, inbound SASL toggles, and outbound smarthost SASL (`lmdb:/etc/postfix/sasl_passwd`, `0600 root:root`).
+  - **Privilege Separation & SELinux Enforcing**: Uses `systemd` path activation (`efa-sasl-apply.path` / `efa-sasl-apply.service`) watching `/var/lib/httpd/efa-sasl.pending.json` (`0600`, immediately deleted on read) with zero `sudo` for Apache and password-free runtime status output.
+
+### Fixed
+- **SELinux Policy (`eFa10.te` v1.0.36)**:
+  - Added minimal `allow init_t httpd_var_lib_t:file { getattr read open watch };` rule for `systemd` `PathExists=` watchers (`efa-sasl-apply.path`, `efa-dnsbl-apply.path`), eliminating AVC denials under SELinux `Enforcing`.
+- **Update Notification Version Sync (`functions.php`, `notifications.inc.php`, `MailWatch.spec`)**:
+  - Synchronized `mailwatch_version()` with the packaged release version (`6.0.11`) and auto-deactivated stale release banners once upgraded so up-to-date systems no longer display a false *"Update Available"* notice.
+
 ## [6.0.10] - 2026-12-21
 
 ### Added

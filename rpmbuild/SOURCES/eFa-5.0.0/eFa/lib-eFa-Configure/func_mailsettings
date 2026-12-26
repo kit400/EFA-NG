@@ -14,6 +14,7 @@ func_mail-settings(){
       echo -e "3) Admin Email"
       echo -e "4) Transport settings"
       echo -e "5) Automated recipient verification"
+      echo -e "6) SASL Authentication & User Management"
       echo -e ""
       echo -e "e) Return to main menu"
       echo -e ""
@@ -26,6 +27,7 @@ func_mail-settings(){
                 3) func_adminemail;;
                 4) func_transport-settings;;
                 5) func_recipient_verification;;
+                6) func_sasl-management;;
                 e) menu=1 && return ;;
                 *) echo -e "Error \"$choice\" is not an option..." && pause
        esac

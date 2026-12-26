@@ -1,5 +1,5 @@
 
-module eFa 1.0.35;
+module eFa 1.0.36;
 
 type mailwatchsql_etc_t;
 type sqlgreysql_etc_t;
@@ -125,7 +125,7 @@ require {
     type usr_t;
     type syslogd_var_run_t;
     type su_exec_t;
-    class file { getattr open read ioctl execute create lock append write unlink setattr execute_no_trans rename map };
+    class file { getattr open read ioctl execute create lock append write unlink setattr execute_no_trans rename map watch };
     class dir { getattr read open search write add_name setattr create remove_name ioctl rmdir watch };
     class sock_file { create getattr setattr write };
     class unix_stream_socket connectto;
@@ -484,6 +484,7 @@ allow init_t su_exec_t:file { execute read open execute_no_trans map };
 allow init_t dcc_client_map_t:file { read write open map lock };
 allow init_t self:process setpgid;
 allow init_t self:passwd rootok;
+allow init_t httpd_var_lib_t:file { getattr read open watch };
 
 #============== rsync_t ===================
 allow rsync_t self:capability dac_override;

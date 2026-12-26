@@ -1,0 +1,7 @@
+[Unit]
+Description=Apply EFA-NG SASL Authentication & User configuration
+After=network-online.target postfix.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/eFa-SASL --apply-pending

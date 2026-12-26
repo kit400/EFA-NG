@@ -1,0 +1,220 @@
+# +---------------------------------------------------+
+# SASL Authentication & User Management menu
+# +---------------------------------------------------+
+func_sasl-management(){
+  local saslmenu=1
+  while [ "$saslmenu" == "1" ]; do
+    func_echo-header
+    echo -e "${bold}SASL Authentication & User Management${clean}"
+    echo ""
+    if [[ ! -x /usr/sbin/eFa-SASL ]]; then
+      echo -e "${red}ERROR: /usr/sbin/eFa-SASL is not installed.${clean}"
+      pause
+      return
+    fi
+
+    /usr/sbin/eFa-SASL --status
+    echo ""
+    echo -e "1) List SASL users"
+    echo -e "2) Add SASL user"
+    echo -e "3) Change user password"
+    echo -e "4) Enable / Disable SASL user"
+    echo -e "5) Delete SASL user"
+    echo -e "6) Test user authentication (doveadm)"
+    echo -e "7) Toggle Submission SASL (Port 587 / TLS + Dovecot)"
+    echo -e "8) Toggle Port 25 SASL Authentication"
+    echo -e "9) Toggle Sender-Login Mismatch Enforcement"
+    echo -e "10) Configure Outbound Smarthost SASL (lmdb:/etc/postfix/sasl_passwd)"
+    echo -e ""
+    echo -e "e) Return to Mail settings"
+    echo -e ""
+    echo -e -n "${green}[eFa-NG]${clean} : "
+    local choice
+    read -r choice
+    case "$choice" in
+      1)
+        echo ""
+        /usr/sbin/eFa-SASL --list
+        echo ""
+        pause
+        ;;
+      2)
+        echo ""
+        local suser spass spass2 scomment ssenders
+        read -r -p "Username (e.g. relay@example.com or scanner1): " suser
+        if [[ -z "$suser" ]]; then
+          echo -e "${yellow}Cancelled.${clean}"
+          pause
+          continue
+        fi
+        read -r -p "Auto-generate strong password? (Y/n): " genyn
+        read -r -p "Comment / description (optional): " scomment
+        read -r -p "Allowed sender addresses, comma-separated (optional): " ssenders
+        if [[ "$genyn" =~ ^[Nn]$ ]]; then
+          read -r -s -p "Password (min 8 chars): " spass
+          echo ""
+          read -r -s -p "Confirm password: " spass2
+          echo ""
+          if [[ "$spass" != "$spass2" ]]; then
+            echo -e "${red}ERROR: Passwords do not match.${clean}"
+            pause
+            continue
+          fi
+          printf '%s\n' "$spass" | /usr/sbin/eFa-SASL --add "$suser" --password-stdin --comment "$scomment" --senders "$ssenders"
+        else
+          /usr/sbin/eFa-SASL --add "$suser" --generate-password --comment "$scomment" --senders "$ssenders"
+        fi
+        echo ""
+        pause
+        ;;
+      3)
+        echo ""
+        /usr/sbin/eFa-SASL --list
+        echo ""
+        local suser spass spass2 genyn
+        read -r -p "Username to update password: " suser
+        if [[ -z "$suser" ]]; then
+          continue
+        fi
+        read -r -p "Auto-generate strong password? (Y/n): " genyn
+        if [[ "$genyn" =~ ^[Nn]$ ]]; then
+          read -r -s -p "New password (min 8 chars): " spass
+          echo ""
+          read -r -s -p "Confirm password: " spass2
+          echo ""
+          if [[ "$spass" != "$spass2" ]]; then
+            echo -e "${red}ERROR: Passwords do not match.${clean}"
+            pause
+            continue
+          fi
+          printf '%s\n' "$spass" | /usr/sbin/eFa-SASL --passwd "$suser" --password-stdin
+        else
+          /usr/sbin/eFa-SASL --passwd "$suser" --generate-password
+        fi
+        echo ""
+        pause
+        ;;
+      4)
+        echo ""
+        /usr/sbin/eFa-SASL --list
+        echo ""
+        local suser sact
+        read -r -p "Username to enable/disable: " suser
+        if [[ -z "$suser" ]]; then
+          continue
+        fi
+        read -r -p "Action [e=enable / d=disable]: " sact
+        if [[ "$sact" =~ ^[Ee]$ ]]; then
+          /usr/sbin/eFa-SASL --enable "$suser"
+        elif [[ "$sact" =~ ^[Dd]$ ]]; then
+          /usr/sbin/eFa-SASL --disable "$suser"
+        else
+          echo -e "${yellow}Cancelled.${clean}"
+        fi
+        echo ""
+        pause
+        ;;
+      5)
+        echo ""
+        /usr/sbin/eFa-SASL --list
+        echo ""
+        local suser sconfirm
+        read -r -p "Username to delete: " suser
+        if [[ -z "$suser" ]]; then
+          continue
+        fi
+        read -r -p "Are you sure you want to delete '$suser'? (y/N): " sconfirm
+        if [[ "$sconfirm" =~ ^[Yy]$ ]]; then
+          /usr/sbin/eFa-SASL --delete "$suser"
+        else
+          echo -e "${yellow}Cancelled.${clean}"
+        fi
+        echo ""
+        pause
+        ;;
+      6)
+        echo ""
+        local suser spass
+        read -r -p "Username to test: " suser
+        if [[ -z "$suser" ]]; then
+          continue
+        fi
+        read -r -s -p "Password: " spass
+        echo ""
+        printf '%s\n' "$spass" | /usr/sbin/eFa-SASL --test-auth "$suser" --password-stdin
+        echo ""
+        pause
+        ;;
+      7)
+        echo ""
+        local cur_sub
+        cur_sub=$(/usr/sbin/eFa-SASL --status --json | python3 -c "import sys,json; print('on' if json.load(sys.stdin)['settings']['submission_enabled'] else 'off')" 2>/dev/null)
+        if [[ "$cur_sub" == "on" ]]; then
+          /usr/sbin/eFa-SASL --set-submission off
+        else
+          /usr/sbin/eFa-SASL --set-submission on
+          echo -e "${yellow}Note: Ensure port 587/tcp is allowed for your client IPs in eFa-Firewall (Mail Clients & Submission).${clean}"
+        fi
+        echo ""
+        pause
+        ;;
+      8)
+        echo ""
+        local cur_p25
+        cur_p25=$(/usr/sbin/eFa-SASL --status --json | python3 -c "import sys,json; print('on' if json.load(sys.stdin)['settings']['port25_sasl_enabled'] else 'off')" 2>/dev/null)
+        if [[ "$cur_p25" == "on" ]]; then
+          /usr/sbin/eFa-SASL --set-port25 off
+        else
+          echo -e "${yellow}WARNING: Exposing SMTP AUTH on port 25 increases brute-force exposure. Submission (587/TLS) is recommended.${clean}"
+          local confirm25
+          read -r -p "Enable SASL AUTH on port 25 anyway? (y/N): " confirm25
+          if [[ "$confirm25" =~ ^[Yy]$ ]]; then
+            /usr/sbin/eFa-SASL --set-port25 on
+          fi
+        fi
+        echo ""
+        pause
+        ;;
+      9)
+        echo ""
+        local cur_sm
+        cur_sm=$(/usr/sbin/eFa-SASL --status --json | python3 -c "import sys,json; print('on' if json.load(sys.stdin)['settings']['enforce_sender_login'] else 'off')" 2>/dev/null)
+        if [[ "$cur_sm" == "on" ]]; then
+          /usr/sbin/eFa-SASL --set-sender-match off
+        else
+          /usr/sbin/eFa-SASL --set-sender-match on
+        fi
+        echo ""
+        pause
+        ;;
+      10)
+        echo ""
+        local out_en out_host out_user out_pass
+        read -r -p "Enable Outbound Smarthost SASL authentication? (y/n): " out_en
+        if [[ "$out_en" =~ ^[Yy]$ ]]; then
+          read -r -p "Relayhost (e.g. [smtp.example.com]:587): " out_host
+          read -r -p "Outbound SASL Username: " out_user
+          read -r -s -p "Outbound SASL Password (leave blank to keep existing): " out_pass
+          echo ""
+          if [[ -n "$out_pass" ]]; then
+            printf '%s\n' "$out_pass" | /usr/sbin/eFa-SASL --set-outbound on --relayhost "$out_host" --outbound-user "$out_user" --password-stdin
+          else
+            /usr/sbin/eFa-SASL --set-outbound on --relayhost "$out_host" --outbound-user "$out_user"
+          fi
+        else
+          /usr/sbin/eFa-SASL --set-outbound off
+        fi
+        echo ""
+        pause
+        ;;
+      e|E)
+        saslmenu=0
+        return
+        ;;
+      *)
+        echo -e "Error \"$choice\" is not an option..."
+        pause
+        ;;
+    esac
+  done
+}

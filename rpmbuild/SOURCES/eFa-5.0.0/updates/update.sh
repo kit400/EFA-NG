@@ -170,6 +170,15 @@ if [[ -f /usr/lib/systemd/system/efa-dnsbl-apply.path ]]; then
     systemctl enable --now efa-dnsbl-apply.path >/dev/null 2>&1 || true
 fi
 
+# Initialize eFa-SASL (status JSON + MailWatch-NG apply watcher)
+if [[ -x /usr/sbin/eFa-SASL ]]; then
+    /usr/sbin/eFa-SASL --init-defaults >/dev/null 2>&1 || true
+fi
+if [[ -f /usr/lib/systemd/system/efa-sasl-apply.path ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now efa-sasl-apply.path >/dev/null 2>&1 || true
+fi
+
 if [[ ! -e /etc/sysconfig/eFa-Daily-DMARC ]]; then
   echo 'SENDREPORTS="yes"' > /etc/sysconfig/eFa-Daily-DMARC
 fi

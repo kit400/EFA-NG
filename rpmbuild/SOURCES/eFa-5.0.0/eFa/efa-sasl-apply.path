@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for pending EFA-NG SASL user & auth updates from MailWatch-NG
+
+[Path]
+PathExists=/var/lib/httpd/efa-sasl.pending.json
+Unit=efa-sasl-apply.service
+
+[Install]
+WantedBy=multi-user.target

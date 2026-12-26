@@ -1,0 +1,855 @@
+#!/usr/bin/env python3
+"""
+eFa-SASL - EFA-NG Postfix & Dovecot SASL Authentication & User Manager
+Manages virtual SMTP SASL users (Dovecot passwd-file SHA512-CRYPT),
+Postfix Submission (port 587/TLS) / optional Port 25 SASL,
+sender-login maps, and outbound smarthost SASL (lmdb:/etc/postfix/sasl_passwd).
+
+Supports CLI, eFa-Configure, and privilege-separated MailWatch-NG Web UI
+via /var/lib/httpd/efa-sasl.pending.json + efa-sasl-apply.path.
+"""
+
+import argparse
+import grp
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import stat
+import string
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+
+CONFIG_FILE = "/etc/eFa/sasl.json"
+DOVECOT_USERS_FILE = "/etc/dovecot/efa-sasl-users"
+DOVECOT_LOCAL_CONF = "/etc/dovecot/local.conf"
+DOVECOT_10_AUTH = "/etc/dovecot/conf.d/10-auth.conf"
+POSTFIX_MASTER_CF = "/etc/postfix/master.cf"
+POSTFIX_SENDER_LOGIN = "/etc/postfix/sasl_sender_login"
+POSTFIX_SASL_PASSWD = "/etc/postfix/sasl_passwd"
+POSTFIX_AUTH_SOCKET = "/var/spool/postfix/private/auth"
+
+HTTPD_STATE_DIR = "/var/lib/httpd"
+STATUS_FILE = "/var/lib/httpd/efa-sasl.status.json"
+PENDING_FILE = "/var/lib/httpd/efa-sasl.pending.json"
+
+USERNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._@+\-]{1,127}$")
+SENDER_RE = re.compile(r"^[a-zA-Z0-9._@+\-]{1,254}$")
+RELAYHOST_RE = re.compile(r"^\[?[a-zA-Z0-9.\-:]+\]?(?::[0-9]{1,5})?$")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def run_cmd(cmd, input_text=None, timeout=20):
+    return subprocess.run(
+        cmd,
+        input=input_text,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def default_config() -> dict:
+    return {
+        "version": 1,
+        "settings": {
+            "submission_enabled": False,
+            "port25_sasl_enabled": False,
+            "enforce_sender_login": False,
+            "disable_system_pam_auth": True,
+            "outbound_enabled": False,
+            "outbound_managed": False,
+            "outbound_relayhost": "",
+            "outbound_username": "",
+            "outbound_password": "",
+        },
+        "users": [],
+    }
+
+
+def load_config() -> dict:
+    cfg = default_config()
+    if os.path.isfile(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if isinstance(data.get("settings"), dict):
+                    cfg["settings"].update(data["settings"])
+                if isinstance(data.get("users"), list):
+                    cfg["users"] = data["users"]
+        except Exception:
+            pass
+    return cfg
+
+
+def atomic_write(path: str, content: str, mode: int = 0o600, uid: int = 0, gid: int = 0):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".efa_sasl_", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(tmp_path, mode)
+        try:
+            os.chown(tmp_path, uid, gid)
+        except PermissionError:
+            pass
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def save_config(cfg: dict):
+    atomic_write(CONFIG_FILE, json.dumps(cfg, indent=2) + "\n", mode=0o600, uid=0, gid=0)
+
+
+def validate_username(username: str) -> str:
+    u = (username or "").strip()
+    if not USERNAME_RE.match(u):
+        raise ValueError(
+            "Invalid username. Allowed: 2-128 chars, letters, digits, '.', '_', '-', '+', '@' (must start with alphanumeric)."
+        )
+    if ":" in u or "\n" in u or "\r" in u:
+        raise ValueError("Invalid characters in username.")
+    return u
+
+
+def validate_password(password: str) -> str:
+    if not isinstance(password, str) or len(password) < 8:
+        raise ValueError("Password must be at least 8 characters long.")
+    if len(password) > 256:
+        raise ValueError("Password is too long (max 256 characters).")
+    if "\n" in password or "\r" in password or "\x00" in password:
+        raise ValueError("Password cannot contain newlines or NUL bytes.")
+    return password
+
+
+def validate_senders(senders_raw) -> list:
+    if isinstance(senders_raw, str):
+        items = [s.strip() for s in re.split(r"[\s,;]+", senders_raw) if s.strip()]
+    elif isinstance(senders_raw, list):
+        items = [str(s).strip() for s in senders_raw if str(s).strip()]
+    else:
+        items = []
+    clean = []
+    seen = set()
+    for item in items:
+        low = item.lower()
+        if not SENDER_RE.match(low):
+            raise ValueError(f"Invalid allowed sender entry: {item}")
+        if low not in seen:
+            seen.add(low)
+            clean.append(low)
+    return clean
+
+
+def hash_password(password: str) -> str:
+    validate_password(password)
+    if shutil.which("doveadm"):
+        # Pass password twice on stdin to doveadm pw (never on command line!)
+        res = run_cmd(
+            ["/usr/bin/doveadm", "pw", "-s", "SHA512-CRYPT"],
+            input_text=f"{password}\n{password}\n",
+            timeout=10,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                line = line.strip()
+                if line.startswith("{SHA512-CRYPT}$6$"):
+                    return line
+    # Fallback via openssl passwd -6
+    if shutil.which("openssl"):
+        res = run_cmd(["/usr/bin/openssl", "passwd", "-6", "-stdin"], input_text=password + "\n", timeout=10)
+        if res.returncode == 0 and res.stdout.strip().startswith("$6$"):
+            return "{SHA512-CRYPT}" + res.stdout.strip()
+    raise RuntimeError("Neither doveadm nor openssl could generate a SHA512-CRYPT password hash.")
+
+
+def generate_password(length: int = 20) -> str:
+    alphabet = string.ascii_letters + string.digits + "!@#$%^&*-_=+"
+    while True:
+        pw = "".join(secrets.choice(alphabet) for _ in range(length))
+        if (
+            any(c.islower() for c in pw)
+            and any(c.isupper() for c in pw)
+            and any(c.isdigit() for c in pw)
+            and any(c in "!@#$%^&*-_=+" for c in pw)
+        ):
+            return pw
+
+
+def find_user(cfg: dict, username: str):
+    low = username.lower()
+    for u in cfg["users"]:
+        if u["username"].lower() == low:
+            return u
+    return None
+
+
+def service_is_active(unit: str) -> bool:
+    res = run_cmd(["systemctl", "is-active", unit], timeout=5)
+    return res.returncode == 0 and res.stdout.strip() == "active"
+
+
+def is_port_listening(port: int) -> bool:
+    res = run_cmd(["ss", "-tlnH", f"sport = :{port}"], timeout=5)
+    return res.returncode == 0 and bool(res.stdout.strip())
+
+
+def apply_dovecot(cfg: dict):
+    settings = cfg["settings"]
+    need_dovecot = bool(settings.get("submission_enabled") or settings.get("port25_sasl_enabled"))
+
+    # Resolve dovecot group gid
+    try:
+        dovecot_gid = grp.getgrnam("dovecot").gr_gid
+    except KeyError:
+        dovecot_gid = 0
+
+    # Write virtual passwd-file with only enabled users
+    lines = ["# Managed by eFa-SASL — do not edit manually\n"]
+    for u in cfg["users"]:
+        if not u.get("enabled", True):
+            continue
+        uname = u.get("username", "").strip()
+        phash = u.get("password_hash", "").strip()
+        if uname and phash:
+            # Dovecot passwd-file format: user:password:uid:gid:(gecos):home:(shell):extra_fields
+            lines.append(f"{uname}:{phash}::::::\n")
+
+    atomic_write(DOVECOT_USERS_FILE, "".join(lines), mode=0o640, uid=0, gid=dovecot_gid)
+    if shutil.which("restorecon"):
+        run_cmd(["restorecon", DOVECOT_USERS_FILE], timeout=5)
+
+    # Disable system PAM auth in 10-auth.conf if configured, so system Linux users cannot SMTP auth
+    if os.path.isfile(DOVECOT_10_AUTH):
+        with open(DOVECOT_10_AUTH, "r", encoding="utf-8") as f:
+            auth_content = f.read()
+        if settings.get("disable_system_pam_auth", True):
+            new_auth = re.sub(
+                r"^!include auth-system\.conf\.ext\b",
+                "#!include auth-system.conf.ext  # disabled by eFa-SASL",
+                auth_content,
+                flags=re.M,
+            )
+            if new_auth != auth_content:
+                atomic_write(DOVECOT_10_AUTH, new_auth, mode=0o644, uid=0, gid=0)
+
+    # Write auth-only /etc/dovecot/local.conf (opens ZERO TCP ports; only Postfix auth socket)
+    local_conf = (
+        "# Managed by eFa-SASL — Auth-only Dovecot SASL provider for Postfix\n"
+        "protocols = none\n"
+        "auth_mechanisms = plain login\n"
+        "disable_plaintext_auth = no\n"
+        "\n"
+        "passdb {\n"
+        "  driver = passwd-file\n"
+        f"  args = scheme=SHA512-CRYPT username_format=%u {DOVECOT_USERS_FILE}\n"
+        "}\n"
+        "\n"
+        "service auth {\n"
+        f"  unix_listener {POSTFIX_AUTH_SOCKET} {{\n"
+        "    mode = 0660\n"
+        "    user = postfix\n"
+        "    group = postfix\n"
+        "  }\n"
+        "}\n"
+    )
+    atomic_write(DOVECOT_LOCAL_CONF, local_conf, mode=0o644, uid=0, gid=0)
+    if shutil.which("restorecon"):
+        run_cmd(["restorecon", DOVECOT_LOCAL_CONF], timeout=5)
+
+    if need_dovecot:
+        res = run_cmd(["systemctl", "enable", "dovecot"], timeout=15)
+        if service_is_active("dovecot"):
+            res = run_cmd(["systemctl", "reload-or-restart", "dovecot"], timeout=20)
+        else:
+            res = run_cmd(["systemctl", "start", "dovecot"], timeout=20)
+        if res.returncode != 0:
+            raise RuntimeError(f"Failed to start dovecot: {res.stderr.strip() or res.stdout.strip()}")
+    else:
+        if service_is_active("dovecot"):
+            run_cmd(["systemctl", "stop", "dovecot"], timeout=15)
+        run_cmd(["systemctl", "disable", "dovecot"], timeout=10)
+
+
+def update_master_cf_submission(enabled: bool, enforce_sender_login: bool):
+    if not os.path.isfile(POSTFIX_MASTER_CF):
+        return
+
+    with open(POSTFIX_MASTER_CF, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    # Remove existing eFa-SASL managed block if present
+    marker_start = "# BEGIN eFa-SASL submission\n"
+    marker_end = "# END eFa-SASL submission\n"
+    cleaned = []
+    inside_marker = False
+    for line in lines:
+        if line == marker_start:
+            inside_marker = True
+            continue
+        if line == marker_end:
+            inside_marker = False
+            continue
+        if not inside_marker:
+            cleaned.append(line)
+
+    # Comment out any unmanaged active `submission inet` stanza and its indented `-o` continuation lines
+    final_lines = []
+    in_unmanaged_sub = False
+    for line in cleaned:
+        if re.match(r"^submission\s+inet\b", line):
+            in_unmanaged_sub = True
+            final_lines.append("# [disabled by eFa-SASL] " + line)
+            continue
+        if in_unmanaged_sub:
+            if line.startswith((" ", "\t")):
+                final_lines.append("# [disabled by eFa-SASL] " + line)
+                continue
+            else:
+                in_unmanaged_sub = False
+        final_lines.append(line)
+
+    if enabled:
+        sender_restr = (
+            "reject_sender_login_mismatch,permit_sasl_authenticated,reject"
+            if enforce_sender_login
+            else "permit_sasl_authenticated,reject"
+        )
+        block = [
+            "\n",
+            marker_start,
+            "submission inet n       -       n       -       -       smtpd\n",
+            "  -o syslog_name=postfix/submission\n",
+            "  -o smtpd_tls_security_level=encrypt\n",
+            "  -o smtpd_sasl_auth_enable=yes\n",
+            "  -o smtpd_sasl_type=dovecot\n",
+            "  -o smtpd_sasl_path=private/auth\n",
+            "  -o smtpd_sasl_security_options=noanonymous\n",
+            "  -o smtpd_sasl_local_domain=$myhostname\n",
+            "  -o smtpd_client_restrictions=permit_sasl_authenticated,reject\n",
+            f"  -o smtpd_sender_login_maps=lmdb:{POSTFIX_SENDER_LOGIN}\n",
+            f"  -o smtpd_sender_restrictions={sender_restr}\n",
+            "  -o smtpd_recipient_restrictions=reject_non_fqdn_recipient,reject_unknown_recipient_domain,permit_sasl_authenticated,reject\n",
+            marker_end,
+        ]
+        final_lines.extend(block)
+
+    atomic_write(POSTFIX_MASTER_CF, "".join(final_lines), mode=0o644, uid=0, gid=0)
+    if shutil.which("restorecon"):
+        run_cmd(["restorecon", POSTFIX_MASTER_CF], timeout=5)
+
+
+def apply_postfix(cfg: dict):
+    settings = cfg["settings"]
+    sub_enabled = bool(settings.get("submission_enabled", False))
+    p25_enabled = bool(settings.get("port25_sasl_enabled", False))
+    enforce_sender = bool(settings.get("enforce_sender_login", False))
+
+    # 1. Build lmdb:/etc/postfix/sasl_sender_login
+    sender_map = {}
+    for u in cfg["users"]:
+        if not u.get("enabled", True):
+            continue
+        uname = u.get("username", "").strip()
+        if not uname:
+            continue
+        senders = u.get("allowed_senders") or []
+        if not senders and "@" in uname:
+            senders = [uname.lower()]
+        for s in senders:
+            sender_map.setdefault(s.lower(), [])
+            if uname not in sender_map[s.lower()]:
+                sender_map[s.lower()].append(uname)
+
+    sl_lines = ["# Managed by eFa-SASL — smtpd_sender_login_maps\n"]
+    for sender, owners in sorted(sender_map.items()):
+        sl_lines.append(f"{sender} {','.join(owners)}\n")
+    atomic_write(POSTFIX_SENDER_LOGIN, "".join(sl_lines), mode=0o644, uid=0, gid=0)
+    res = run_cmd(["/usr/sbin/postmap", f"lmdb:{POSTFIX_SENDER_LOGIN}"], timeout=10)
+    if res.returncode != 0:
+        raise RuntimeError(f"postmap sasl_sender_login failed: {res.stderr.strip()}")
+    if os.path.exists(POSTFIX_SENDER_LOGIN + ".lmdb"):
+        os.chmod(POSTFIX_SENDER_LOGIN + ".lmdb", 0o644)
+
+    # 2. Update master.cf submission service
+    update_master_cf_submission(sub_enabled, enforce_sender)
+
+    # 3. Port 25 SASL settings in main.cf
+    if p25_enabled:
+        run_cmd(["postconf", "-e", "smtpd_sasl_auth_enable = yes"])
+        run_cmd(["postconf", "-e", "smtpd_sasl_type = dovecot"])
+        run_cmd(["postconf", "-e", "smtpd_sasl_path = private/auth"])
+        run_cmd(["postconf", "-e", "smtpd_sasl_security_options = noanonymous"])
+        run_cmd(["postconf", "-e", "smtpd_sasl_tls_security_options = noanonymous"])
+        run_cmd(["postconf", "-e", "broken_sasl_auth_clients = yes"])
+        run_cmd(["postconf", "-e", f"smtpd_sender_login_maps = lmdb:{POSTFIX_SENDER_LOGIN}"])
+    else:
+        run_cmd(["postconf", "-e", "smtpd_sasl_auth_enable = no"])
+
+    # 4. Outbound smarthost SASL (lmdb:/etc/postfix/sasl_passwd)
+    out_managed = bool(settings.get("outbound_managed", False))
+    out_enabled = bool(settings.get("outbound_enabled", False))
+    out_host = (settings.get("outbound_relayhost") or "").strip()
+    out_user = (settings.get("outbound_username") or "").strip()
+    out_pass = settings.get("outbound_password") or ""
+
+    if out_managed or (out_enabled and out_host and out_user and out_pass):
+        if out_enabled and out_host and out_user and out_pass:
+            passwd_content = f"# Managed by eFa-SASL\n{out_host} {out_user}:{out_pass}\n"
+            atomic_write(POSTFIX_SASL_PASSWD, passwd_content, mode=0o600, uid=0, gid=0)
+            res = run_cmd(["/usr/sbin/postmap", f"lmdb:{POSTFIX_SASL_PASSWD}"], timeout=10)
+            if res.returncode != 0:
+                raise RuntimeError(f"postmap sasl_passwd failed: {res.stderr.strip()}")
+            for p in (POSTFIX_SASL_PASSWD, POSTFIX_SASL_PASSWD + ".lmdb"):
+                if os.path.exists(p):
+                    os.chown(p, 0, 0)
+                    os.chmod(p, 0o600)
+            run_cmd(["postconf", "-e", f"relayhost = {out_host}"])
+            run_cmd(["postconf", "-e", "smtp_sasl_auth_enable = yes"])
+            run_cmd(["postconf", "-e", f"smtp_sasl_password_maps = lmdb:{POSTFIX_SASL_PASSWD}"])
+            run_cmd(["postconf", "-e", "smtp_sasl_security_options = noanonymous"])
+            run_cmd(["postconf", "-e", "smtp_tls_security_level = may"])
+        else:
+            run_cmd(["postconf", "-e", "smtp_sasl_auth_enable = no"])
+            run_cmd(["postconf", "-e", "smtp_sasl_password_maps ="])
+
+    # Validate & reload Postfix
+    chk = run_cmd(["/usr/sbin/postfix", "check"], timeout=10)
+    if chk.returncode != 0:
+        raise RuntimeError(f"postfix check failed: {chk.stderr.strip()}")
+
+    if service_is_active("postfix"):
+        # Reload handles main.cf + master.cf cleanly
+        rel = run_cmd(["systemctl", "reload", "postfix"], timeout=15)
+        if rel.returncode != 0:
+            raise RuntimeError(f"postfix reload failed: {rel.stderr.strip()}")
+
+
+def write_status(cfg: dict, last_ok: bool = True, last_error: str = "", last_message: str = "", request_id: str = ""):
+    settings = cfg["settings"]
+    safe_settings = {
+        "submission_enabled": bool(settings.get("submission_enabled", False)),
+        "port25_sasl_enabled": bool(settings.get("port25_sasl_enabled", False)),
+        "enforce_sender_login": bool(settings.get("enforce_sender_login", False)),
+        "disable_system_pam_auth": bool(settings.get("disable_system_pam_auth", True)),
+        "outbound_enabled": bool(settings.get("outbound_enabled", False)),
+        "outbound_relayhost": settings.get("outbound_relayhost", ""),
+        "outbound_username": settings.get("outbound_username", ""),
+        "outbound_has_password": bool(settings.get("outbound_password")),
+    }
+
+    safe_users = []
+    active_count = 0
+    for u in cfg["users"]:
+        en = bool(u.get("enabled", True))
+        if en:
+            active_count += 1
+        safe_users.append({
+            "username": u.get("username", ""),
+            "enabled": en,
+            "allowed_senders": u.get("allowed_senders", []),
+            "comment": u.get("comment", ""),
+            "created_at": u.get("created_at", ""),
+            "updated_at": u.get("updated_at", ""),
+        })
+
+    status_obj = {
+        "updated_at": utc_now(),
+        "last_request_id": request_id,
+        "last_ok": last_ok,
+        "last_error": last_error,
+        "last_message": last_message,
+        "runtime": {
+            "dovecot_active": service_is_active("dovecot"),
+            "postfix_active": service_is_active("postfix"),
+            "socket_exists": os.path.exists(POSTFIX_AUTH_SOCKET),
+            "port587_listening": is_port_listening(587),
+            "total_users": len(safe_users),
+            "active_users": active_count,
+        },
+        "settings": safe_settings,
+        "users": safe_users,
+    }
+
+    try:
+        apache_gid = grp.getgrnam("apache").gr_gid
+    except KeyError:
+        apache_gid = 0
+
+    os.makedirs(HTTPD_STATE_DIR, exist_ok=True)
+    atomic_write(STATUS_FILE, json.dumps(status_obj, indent=2) + "\n", mode=0o644, uid=0, gid=apache_gid)
+    if shutil.which("restorecon"):
+        run_cmd(["restorecon", STATUS_FILE], timeout=5)
+    return status_obj
+
+
+def apply_all(cfg: dict, message: str = "Configuration applied", request_id: str = ""):
+    save_config(cfg)
+    apply_dovecot(cfg)
+    apply_postfix(cfg)
+    return write_status(cfg, last_ok=True, last_error="", last_message=message, request_id=request_id)
+
+
+def process_action(cfg: dict, action: str, payload: dict) -> str:
+    now = utc_now()
+
+    if action == "add_user":
+        username = validate_username(payload.get("username", ""))
+        if find_user(cfg, username) is not None:
+            raise ValueError(f"SASL user '{username}' already exists.")
+        password = validate_password(payload.get("password", ""))
+        senders = validate_senders(payload.get("allowed_senders", []))
+        comment = str(payload.get("comment", "")).strip()[:200]
+        phash = hash_password(password)
+        cfg["users"].append({
+            "username": username,
+            "password_hash": phash,
+            "enabled": True,
+            "allowed_senders": senders,
+            "comment": comment,
+            "created_at": now,
+            "updated_at": now,
+        })
+        cfg["users"].sort(key=lambda x: x["username"].lower())
+        return f"Added SASL user '{username}'."
+
+    elif action == "update_password":
+        username = validate_username(payload.get("username", ""))
+        user = find_user(cfg, username)
+        if user is None:
+            raise ValueError(f"SASL user '{username}' not found.")
+        password = validate_password(payload.get("password", ""))
+        user["password_hash"] = hash_password(password)
+        user["updated_at"] = now
+        return f"Updated password for SASL user '{username}'."
+
+    elif action == "edit_user":
+        username = validate_username(payload.get("username", ""))
+        user = find_user(cfg, username)
+        if user is None:
+            raise ValueError(f"SASL user '{username}' not found.")
+        if "comment" in payload:
+            user["comment"] = str(payload.get("comment", "")).strip()[:200]
+        if "allowed_senders" in payload:
+            user["allowed_senders"] = validate_senders(payload.get("allowed_senders", []))
+        if payload.get("password"):
+            user["password_hash"] = hash_password(payload["password"])
+        user["updated_at"] = now
+        return f"Updated SASL user '{username}'."
+
+    elif action == "toggle_user":
+        username = validate_username(payload.get("username", ""))
+        user = find_user(cfg, username)
+        if user is None:
+            raise ValueError(f"SASL user '{username}' not found.")
+        if "enabled" in payload:
+            user["enabled"] = bool(payload["enabled"])
+        else:
+            user["enabled"] = not bool(user.get("enabled", True))
+        user["updated_at"] = now
+        state = "enabled" if user["enabled"] else "disabled"
+        return f"SASL user '{username}' {state}."
+
+    elif action == "delete_user":
+        username = validate_username(payload.get("username", ""))
+        before = len(cfg["users"])
+        cfg["users"] = [u for u in cfg["users"] if u["username"].lower() != username.lower()]
+        if len(cfg["users"]) == before:
+            raise ValueError(f"SASL user '{username}' not found.")
+        return f"Deleted SASL user '{username}'."
+
+    elif action == "update_inbound_settings":
+        s = cfg["settings"]
+        s["submission_enabled"] = bool(payload.get("submission_enabled", False))
+        s["port25_sasl_enabled"] = bool(payload.get("port25_sasl_enabled", False))
+        s["enforce_sender_login"] = bool(payload.get("enforce_sender_login", False))
+        return "Updated inbound SASL settings."
+
+    elif action == "update_outbound_settings":
+        s = cfg["settings"]
+        out_en = bool(payload.get("outbound_enabled", False))
+        relay = str(payload.get("outbound_relayhost", "")).strip()
+        uname = str(payload.get("outbound_username", "")).strip()
+        pw = payload.get("outbound_password", "")
+
+        if out_en:
+            if not relay or not RELAYHOST_RE.match(relay):
+                raise ValueError("Invalid relay host format (e.g. [smtp.example.com]:587).")
+            if not uname or "\n" in uname or " " in uname:
+                raise ValueError("Invalid outbound SASL username.")
+            if not pw and not s.get("outbound_password"):
+                raise ValueError("Outbound SASL password is required.")
+
+        s["outbound_managed"] = True
+        s["outbound_enabled"] = out_en
+        s["outbound_relayhost"] = relay
+        s["outbound_username"] = uname
+        if pw:
+            if "\n" in pw or "\r" in pw:
+                raise ValueError("Invalid characters in outbound password.")
+            s["outbound_password"] = pw
+        return "Updated outbound smarthost SASL settings."
+
+    elif action == "refresh_status":
+        return "Refreshed SASL runtime status."
+
+    else:
+        raise ValueError(f"Unknown action: {action}")
+
+
+def handle_apply_pending():
+    cfg = load_config()
+    if not os.path.isfile(PENDING_FILE):
+        write_status(cfg, last_ok=True, last_message="No pending changes.")
+        return 0
+
+    req_id = ""
+    raw = ""
+    try:
+        with open(PENDING_FILE, "r", encoding="utf-8") as f:
+            raw = f.read()
+    finally:
+        # Immediately shred/remove pending file so credentials never linger on disk
+        try:
+            os.unlink(PENDING_FILE)
+        except OSError:
+            pass
+
+    try:
+        req = json.loads(raw)
+        req_id = str(req.get("request_id", ""))
+        action = str(req.get("action", ""))
+        payload = req.get("payload") or {}
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid payload.")
+
+        msg = process_action(cfg, action, payload)
+        if action == "refresh_status":
+            write_status(cfg, last_ok=True, last_error="", last_message=msg, request_id=req_id)
+        else:
+            apply_all(cfg, message=msg, request_id=req_id)
+        return 0
+    except Exception as exc:
+        write_status(cfg, last_ok=False, last_error=str(exc), last_message="", request_id=req_id)
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+def detect_initial_settings(cfg: dict):
+    """On first --init-defaults, reflect current system state without disrupting running mail."""
+    s = cfg["settings"]
+    s["submission_enabled"] = service_is_active("dovecot") and is_port_listening(587)
+    res = run_cmd(["postconf", "-h", "smtpd_sasl_auth_enable"], timeout=5)
+    s["port25_sasl_enabled"] = (res.returncode == 0 and res.stdout.strip().lower() == "yes")
+    res_out = run_cmd(["postconf", "-h", "smtp_sasl_auth_enable"], timeout=5)
+    s["outbound_enabled"] = (res_out.returncode == 0 and res_out.stdout.strip().lower() == "yes")
+    res_rh = run_cmd(["postconf", "-h", "relayhost"], timeout=5)
+    if res_rh.returncode == 0:
+        s["outbound_relayhost"] = res_rh.stdout.strip()
+
+
+def cmd_test_auth(username: str, password: str) -> int:
+    if not service_is_active("dovecot"):
+        print("FAIL: dovecot service is not active. Enable Submission SASL first.", file=sys.stderr)
+        return 1
+    if not shutil.which("doveadm"):
+        print("FAIL: doveadm binary not found.", file=sys.stderr)
+        return 1
+    res = run_cmd(["/usr/bin/doveadm", "auth", "test", username, password], timeout=10)
+    if res.returncode == 0:
+        print(f"OK: Authentication succeeded for '{username}'.")
+        return 0
+    print(f"FAIL: Authentication failed for '{username}': {res.stdout.strip()} {res.stderr.strip()}", file=sys.stderr)
+    return 1
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("ERROR: eFa-SASL must be run as root.", file=sys.stderr)
+        return 1
+
+    parser = argparse.ArgumentParser(description="EFA-NG Postfix & Dovecot SASL Manager")
+    parser.add_argument("--init-defaults", action="store_true", help="Initialize config and status JSON without disrupting services")
+    parser.add_argument("--status", action="store_true", help="Show SASL status")
+    parser.add_argument("--json", action="store_true", help="Output status in JSON")
+    parser.add_argument("--list", action="store_true", help="List SASL users")
+    parser.add_argument("--add", metavar="USER", help="Add a new SASL user")
+    parser.add_argument("--passwd", metavar="USER", help="Change password for a SASL user")
+    parser.add_argument("--enable", metavar="USER", help="Enable a SASL user")
+    parser.add_argument("--disable", metavar="USER", help="Disable a SASL user")
+    parser.add_argument("--delete", metavar="USER", help="Delete a SASL user")
+    parser.add_argument("--test-auth", metavar="USER", help="Test authentication via doveadm auth test")
+    parser.add_argument("--password-stdin", action="store_true", help="Read password from stdin")
+    parser.add_argument("--generate-password", action="store_true", help="Auto-generate a strong password")
+    parser.add_argument("--comment", default="", help="Comment/description for user")
+    parser.add_argument("--senders", default="", help="Comma-separated allowed sender addresses")
+    parser.add_argument("--set-submission", choices=["on", "off"], help="Enable/disable Submission 587/TLS + Dovecot")
+    parser.add_argument("--set-port25", choices=["on", "off"], help="Enable/disable SASL on port 25")
+    parser.add_argument("--set-sender-match", choices=["on", "off"], help="Enable/disable reject_sender_login_mismatch")
+    parser.add_argument("--set-outbound", choices=["on", "off"], help="Enable/disable outbound smarthost SASL")
+    parser.add_argument("--relayhost", default="", help="Outbound relayhost (e.g. [smtp.example.com]:587)")
+    parser.add_argument("--outbound-user", default="", help="Outbound smarthost SASL username")
+    parser.add_argument("--apply", action="store_true", help="Re-apply current SASL configuration")
+    parser.add_argument("--apply-pending", action="store_true", help="Apply pending request from MailWatch-NG UI")
+
+    args = parser.parse_args()
+
+    if args.apply_pending:
+        return handle_apply_pending()
+
+    if args.init_defaults:
+        if not os.path.isfile(CONFIG_FILE):
+            cfg = default_config()
+            detect_initial_settings(cfg)
+            save_config(cfg)
+        else:
+            cfg = load_config()
+        write_status(cfg, last_ok=True, last_message="Initialized.")
+        return 0
+
+    cfg = load_config()
+
+    if args.status:
+        st = write_status(cfg, last_ok=True)
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            rt = st["runtime"]
+            s = st["settings"]
+            print(f"Submission 587/TLS : {'ENABLED' if s['submission_enabled'] else 'DISABLED'} (listening: {'yes' if rt['port587_listening'] else 'no'})")
+            print(f"Port 25 SASL       : {'ENABLED' if s['port25_sasl_enabled'] else 'DISABLED'}")
+            print(f"Sender-Login Match : {'ENABLED' if s['enforce_sender_login'] else 'DISABLED'}")
+            print(f"Dovecot Auth       : {'active' if rt['dovecot_active'] else 'inactive'} (socket: {'present' if rt['socket_exists'] else 'missing'})")
+            print(f"Postfix            : {'active' if rt['postfix_active'] else 'inactive'}")
+            print(f"SASL Users         : {rt['active_users']} active / {rt['total_users']} total")
+            print(f"Outbound Smarthost : {'ENABLED (' + s['outbound_relayhost'] + ')' if s['outbound_enabled'] else 'DISABLED'}")
+        return 0
+
+    if args.list:
+        if not cfg["users"]:
+            print("No SASL users configured.")
+            return 0
+        print(f"{'USERNAME':<34} {'STATUS':<10} {'ALLOWED SENDERS':<30} COMMENT")
+        print("-" * 95)
+        for u in cfg["users"]:
+            st = "ACTIVE" if u.get("enabled", True) else "DISABLED"
+            senders = ",".join(u.get("allowed_senders") or []) or "(any)"
+            print(f"{u['username']:<34} {st:<10} {senders:<30} {u.get('comment', '')}")
+        return 0
+
+    if args.test_auth:
+        pw = sys.stdin.readline().rstrip("\r\n") if args.password_stdin else ""
+        if not pw:
+            print("ERROR: Use --password-stdin to pass password.", file=sys.stderr)
+            return 1
+        return cmd_test_auth(args.test_auth, pw)
+
+    try:
+        if args.add:
+            if args.generate_password:
+                pw = generate_password()
+            elif args.password_stdin:
+                pw = sys.stdin.readline().rstrip("\r\n")
+            else:
+                raise ValueError("Specify --password-stdin or --generate-password.")
+            msg = process_action(cfg, "add_user", {
+                "username": args.add,
+                "password": pw,
+                "comment": args.comment,
+                "allowed_senders": args.senders,
+            })
+            apply_all(cfg, message=msg)
+            print(msg)
+            if args.generate_password:
+                print(f"Generated password: {pw}")
+            return 0
+
+        if args.passwd:
+            if args.generate_password:
+                pw = generate_password()
+            elif args.password_stdin:
+                pw = sys.stdin.readline().rstrip("\r\n")
+            else:
+                raise ValueError("Specify --password-stdin or --generate-password.")
+            msg = process_action(cfg, "update_password", {"username": args.passwd, "password": pw})
+            apply_all(cfg, message=msg)
+            print(msg)
+            if args.generate_password:
+                print(f"Generated password: {pw}")
+            return 0
+
+        if args.enable:
+            msg = process_action(cfg, "toggle_user", {"username": args.enable, "enabled": True})
+            apply_all(cfg, message=msg)
+            print(msg)
+            return 0
+
+        if args.disable:
+            msg = process_action(cfg, "toggle_user", {"username": args.disable, "enabled": False})
+            apply_all(cfg, message=msg)
+            print(msg)
+            return 0
+
+        if args.delete:
+            msg = process_action(cfg, "delete_user", {"username": args.delete})
+            apply_all(cfg, message=msg)
+            print(msg)
+            return 0
+
+        if args.set_submission or args.set_port25 or args.set_sender_match:
+            s = cfg["settings"]
+            payload = {
+                "submission_enabled": (args.set_submission == "on") if args.set_submission else s["submission_enabled"],
+                "port25_sasl_enabled": (args.set_port25 == "on") if args.set_port25 else s["port25_sasl_enabled"],
+                "enforce_sender_login": (args.set_sender_match == "on") if args.set_sender_match else s["enforce_sender_login"],
+            }
+            msg = process_action(cfg, "update_inbound_settings", payload)
+            apply_all(cfg, message=msg)
+            print(msg)
+            return 0
+
+        if args.set_outbound:
+            pw = sys.stdin.readline().rstrip("\r\n") if args.password_stdin else ""
+            s = cfg["settings"]
+            payload = {
+                "outbound_enabled": (args.set_outbound == "on"),
+                "outbound_relayhost": args.relayhost or s.get("outbound_relayhost", ""),
+                "outbound_username": args.outbound_user or s.get("outbound_username", ""),
+                "outbound_password": pw,
+            }
+            msg = process_action(cfg, "update_outbound_settings", payload)
+            apply_all(cfg, message=msg)
+            print(msg)
+            return 0
+
+        if args.apply:
+            apply_all(cfg, message="Re-applied SASL configuration.")
+            print("SASL configuration applied successfully.")
+            return 0
+
+        parser.print_help()
+        return 0
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
