@@ -5,6 +5,25 @@ All notable changes to the EFA-NG (Email Filter Appliance - Next Generation) pro
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.0.13] - 2026-12-27
+
+### Added
+- **Allowlist / Blocklist Rule Optimizer & Duplicate Finder (`lists.php`, `list_optimizer.inc.php`)**:
+  - Fast `O(N)` analyzer mirroring exact MailScanner `SQLBlackWhiteList.pm` matching semantics across Global, Domain, and User scopes.
+  - **Overlapped / Shadowed Rules**: Detects redundant entries covered by broader wildcards (e.g. `*.example` covering `user@sub.example`), domains (`example.com` covering `user@example.com`), IPv4 prefixes (`192.168.1` covering `192.168.1.55`), or wider recipient scopes — grouped by root parent rule for safe one-click cleanup.
+  - **Exact & Equivalent Duplicates**: Flags case-insensitive duplicates, `@example.com` vs `example.com`, and trailing-dot IP prefix equivalents while preserving the canonical rule.
+  - **Pattern Syntax Warnings & Auto-Fix**: Detects non-matching patterns (`@*.example.com`, CIDR `/24`/`/16`/`/8`, trailing-dot full IPv4, leading/trailing whitespace) with CSRF-protected one-click Auto-Fix and audit logging.
+  - **Allowlist vs Blocklist Conflict Audit**: Highlights dead Blocklist rules overridden by Allowlist as well as intentional Allowlist exceptions (never auto-selected for removal).
+  - **Inline Table Badges & Status Filter**: Adds clickable issue badges directly on table rows and a *Status* filter (`Issues Only`, `Overlapped`, `Duplicates`, `Pattern Warnings`, `Overridden Blocks`).
+- **Modernized MariaDB / MySQL Status & Tuning Advisor (`mysql_status.php`, `mysql_tuner.inc.php`)**:
+  - **MySQLTuner-Style Diagnostics & Health Score (0–100)**: Automated `[CRIT]` / `[WARN]` / `[INFO]` / `[OK]` recommendations covering OOM memory safety vs host RAM (`/proc/meminfo`), `innodb_buffer_pool_size` sizing & hit ratio (safely capped for ClamAV/MailScanner headroom), redo logs, disk temp tables, thread/table caches, sorts/joins, query cache, slow queries, table fragmentation (`OPTIMIZE TABLE` hints), and legacy MyISAM detection.
+  - **Ready-to-Copy Configuration Snippet**: Generates a tailored `/etc/my.cnf.d/99-efa-tuning.cnf` block with one-click copy.
+  - **4 Interactive ECharts Visualizations**: Memory Footprint vs Host RAM, Engine Cache & Buffer Efficiency %, Query Workload Mix (`SELECT`/`INSERT`/`UPDATE`/`DELETE`), and Top 10 Tables (Data / Index / Fragmentation).
+  - **Modern Tabbed Inspector**: Searchable Server Variables, Status Counters, Tables & Storage (with CSV export), and Active Processlist (with *Hide Sleep* and slow-query highlighting).
+- **Clickable Drill-Down Rows Across Top & Date Reports (`graphgenerator.inc.php`, `reports.php`, `rep_top_*.php`, `rep_total_mail_by_date.php`)**:
+  - Clicking any row in Top Senders/Recipients (by quantity & volume), Top Sender/Recipient Domains, Top Mail Relays (IP/Hostname), Top TLDs (`REGEXP`), or Total Mail by Date automatically applies the corresponding filter and opens `rep_message_listing.php`.
+  - Smart filter replacement in `reports.php` (`action=drilldown`) replaces any prior filter on the same column/operator while preserving other active filters (such as date range).
+
 ## [6.0.12] - 2026-12-27
 
 ### Added
