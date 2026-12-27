@@ -17,11 +17,11 @@
 # along with this SPEC. If not, see <http://www.gnu.org/licenses/>.
 #-----------------------------------------------------------------------------#
 
-%define releasenum 3
+%define releasenum 1
 
 Name:      eFa
 Summary:   eFa Maintenance rpm
-Version: 6.0.11
+Version: 6.0.12
 Release:   %{releasenum}.eFa%{?dist}
 Group:     Applications/System
 URL:       https://efa-ng.space.ua
@@ -435,11 +435,14 @@ mv eFa/eFa-Configure $RPM_BUILD_ROOT%{_sbindir}
 [ -f eFa/eFa-Firewall ] && mv eFa/eFa-Firewall $RPM_BUILD_ROOT%{_sbindir}
 [ -f eFa/eFa-DNSBL ] && mv eFa/eFa-DNSBL $RPM_BUILD_ROOT%{_sbindir}
 [ -f eFa/eFa-SASL ] && mv eFa/eFa-SASL $RPM_BUILD_ROOT%{_sbindir}
+[ -f eFa/eFa-DCC ] && mv eFa/eFa-DCC $RPM_BUILD_ROOT%{_sbindir}
 mkdir -p $RPM_BUILD_ROOT%{_unitdir}
 [ -f eFa/efa-dnsbl-apply.path ] && mv eFa/efa-dnsbl-apply.path $RPM_BUILD_ROOT%{_unitdir}/efa-dnsbl-apply.path
 [ -f eFa/efa-dnsbl-apply.service ] && mv eFa/efa-dnsbl-apply.service $RPM_BUILD_ROOT%{_unitdir}/efa-dnsbl-apply.service
 [ -f eFa/efa-sasl-apply.path ] && mv eFa/efa-sasl-apply.path $RPM_BUILD_ROOT%{_unitdir}/efa-sasl-apply.path
 [ -f eFa/efa-sasl-apply.service ] && mv eFa/efa-sasl-apply.service $RPM_BUILD_ROOT%{_unitdir}/efa-sasl-apply.service
+[ -f eFa/efa-dcc-apply.path ] && mv eFa/efa-dcc-apply.path $RPM_BUILD_ROOT%{_unitdir}/efa-dcc-apply.path
+[ -f eFa/efa-dcc-apply.service ] && mv eFa/efa-dcc-apply.service $RPM_BUILD_ROOT%{_unitdir}/efa-dcc-apply.service
 mkdir -p $RPM_BUILD_ROOT%{_sysconfdir}/eFa
 [ -f eFa/firewall.conf.default ] && mv eFa/firewall.conf.default $RPM_BUILD_ROOT%{_sysconfdir}/eFa/firewall.conf.default
 
@@ -535,9 +538,13 @@ if [ "$1" = "1" ]; then
         if [ -x %{_sbindir}/eFa-SASL ]; then
             %{_sbindir}/eFa-SASL --init-defaults >/dev/null 2>&1 || true
         fi
+        if [ -x %{_sbindir}/eFa-DCC ]; then
+            %{_sbindir}/eFa-DCC --init-defaults >/dev/null 2>&1 || true
+        fi
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl enable --now efa-dnsbl-apply.path >/dev/null 2>&1 || true
         systemctl enable --now efa-sasl-apply.path >/dev/null 2>&1 || true
+        systemctl enable --now efa-dcc-apply.path >/dev/null 2>&1 || true
 
         echo "Build completed!"
     fi
@@ -554,6 +561,15 @@ if [[ "$1" == "2" || "$flag" == "1" ]]; then
        
     # cleanup if sucessful
     rm -rf /usr/src/eFa
+    # Record previous eFa version on version bump so NEW badges persist across multi-version upgrades (e.g. 6.0.10 -> 6.0.12)
+    if [ -f %{_sysconfdir}/eFa-Version ]; then
+        OLD_EFA_VER=$(head -n 1 %{_sysconfdir}/eFa-Version 2>/dev/null | sed 's/^eFa-//; s/[^0-9.].*$//')
+        NEW_EFA_VER=$(echo "%{version}" | sed 's/[^0-9.].*$//')
+        if [ -n "$OLD_EFA_VER" ] && [ -n "$NEW_EFA_VER" ] && [ "$OLD_EFA_VER" != "$NEW_EFA_VER" ]; then
+            echo "$OLD_EFA_VER" > %{_sysconfdir}/eFa-Previous-Version
+            chmod 0644 %{_sysconfdir}/eFa-Previous-Version 2>/dev/null || true
+        fi
+    fi
     echo "%{version}" > %{_sysconfdir}/eFa-Version
     echo "eFa-%{version}" > %{_sysconfdir}/EFA-Version
 
@@ -582,10 +598,13 @@ rm -rf $RPM_BUILD_ROOT
 %attr(0755, root, root) %{_sbindir}/eFa-Firewall
 %attr(0755, root, root) %{_sbindir}/eFa-DNSBL
 %attr(0755, root, root) %{_sbindir}/eFa-SASL
+%attr(0755, root, root) %{_sbindir}/eFa-DCC
 %attr(0644, root, root) %{_unitdir}/efa-dnsbl-apply.path
 %attr(0644, root, root) %{_unitdir}/efa-dnsbl-apply.service
 %attr(0644, root, root) %{_unitdir}/efa-sasl-apply.path
 %attr(0644, root, root) %{_unitdir}/efa-sasl-apply.service
+%attr(0644, root, root) %{_unitdir}/efa-dcc-apply.path
+%attr(0644, root, root) %{_unitdir}/efa-dcc-apply.service
 %config(noreplace) %attr(0640, root, root) %{_sysconfdir}/eFa/firewall.conf.default
 %attr(0755, root, root) %{_sbindir}/eFa-Monitor-cron
 %config(noreplace) %{_sysconfdir}/sysconfig/eFa-Monitor

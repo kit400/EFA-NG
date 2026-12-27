@@ -1,0 +1,1049 @@
+#!/usr/bin/env python3
+"""
+eFa-DCC - EFA-NG DCC (Distributed Checksum Clearinghouses) Manager
+Manages adcc.service (dccifd), /var/dcc/dcc_conf, /var/dcc/whiteclnt,
+SpamAssassin DCC plugin & score tuning (/etc/mail/spamassassin/98_efa_dcc_tuning.cf),
+and public/custom DCC server pools via cdcc.
+
+Supports CLI and privilege-separated MailWatch-NG Web UI via
+/var/lib/httpd/efa-dcc.pending.json + efa-dcc-apply.path (zero sudo for apache).
+"""
+
+import argparse
+import grp
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+
+CONFIG_FILE = "/etc/eFa/dcc.json"
+DCC_CONF = "/var/dcc/dcc_conf"
+DCC_WHITECLNT = "/var/dcc/whiteclnt"
+DCC_LOG_DIR = "/var/dcc/log"
+DCC_SOCKET = "/var/dcc/dccifd"
+CDCC_BIN = "/usr/bin/cdcc"
+SA_V310_PRE = "/etc/mail/spamassassin/v310.pre"
+SA_MS_CONF = "/etc/MailScanner/spamassassin.conf"
+SA_TUNING_CF = "/etc/mail/spamassassin/98_efa_dcc_tuning.cf"
+
+HTTPD_STATE_DIR = "/var/lib/httpd"
+STATUS_FILE = "/var/lib/httpd/efa-dcc.status.json"
+PENDING_FILE = "/var/lib/httpd/efa-dcc.pending.json"
+
+DEFAULT_PUBLIC_POOLS = [
+    "dcc1.dcc-servers.net",
+    "dcc2.dcc-servers.net",
+    "dcc3.dcc-servers.net",
+    "dcc4.dcc-servers.net",
+    "dcc5.dcc-servers.net",
+]
+
+SCORE_RULES_META = [
+    ("DCC_CHECK", 1.1, 1.1, "Detected as bulk mail by DCC checksum network"),
+    ("DCC_REPUT_99_100", 2.0, 1.4, "DCC sender reputation 99-100% (high-confidence spam)"),
+    ("DCC_REPUT_95_98", 1.0, 1.0, "DCC sender reputation 95-98% (mostly spam)"),
+    ("DCC_REPUT_90_94", 0.6, 0.6, "DCC sender reputation 90-94% (suspicious bulk)"),
+    ("DCC_REPUT_70_89", 0.1, 0.1, "DCC sender reputation 70-89% (mixed bulk)"),
+    ("DCC_REPUT_13_19", -0.1, -0.1, "DCC sender reputation 13-19% (mostly ham)"),
+    ("DCC_REPUT_00_12", -0.5, -0.4, "DCC sender reputation 0-12% (trusted ham shield)"),
+    ("DIGEST_MULTIPLE", 1.2, 0.29, "Matched by 2+ digest networks (DCC / Pyzor / Razor2)"),
+]
+
+WHITELIST_TYPES = {
+    "ip": "ok\tip",
+    "env_from": "ok\tenv_from",
+    "from": "ok\tfrom",
+    "env_to": "ok\tenv_to",
+    "mail_host": "ok\tsubstitute mail_host",
+    "list_id": "ok\tsubstitute List-ID",
+}
+
+HOST_RE = re.compile(r"^[a-zA-Z0-9.\-:]{2,253}$")
+EMAIL_OR_DOM_RE = re.compile(r"^[a-zA-Z0-9._@+\-]{2,254}$")
+LIST_ID_RE = re.compile(r"^[a-zA-Z0-9._@+\-<>]{2,254}$")
+CLIENT_ID_RE = re.compile(r"^[a-zA-Z0-9._\-]{1,64}$")
+ALLOWED_LOG_AT = {"NEVER", "5", "20", "50", "100", "MANY"}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def run_cmd(cmd, input_text=None, timeout=25):
+    return subprocess.run(
+        cmd,
+        input=input_text,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def default_scores() -> dict:
+    return {name: rec for name, rec, _def, _desc in SCORE_RULES_META}
+
+
+def default_config() -> dict:
+    return {
+        "version": 1,
+        "settings": {
+            "enabled": True,
+            "dcc_timeout": 10,
+            "dcc_log_at": "NEVER",
+            "dcc_add_header": False,
+            "pool_mode": "default",
+            "custom_host": "",
+            "custom_client_id": "",
+            "custom_password": "",
+        },
+        "scores": default_scores(),
+        "whitelist": [],
+    }
+
+
+def atomic_write(path: str, content: str, mode: int = 0o600, uid: int = 0, gid: int = 0):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".efa_dcc_", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(tmp_path, mode)
+        try:
+            os.chown(tmp_path, uid, gid)
+        except PermissionError:
+            pass
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def load_config() -> dict:
+    cfg = default_config()
+    if os.path.isfile(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                if isinstance(data.get("settings"), dict):
+                    cfg["settings"].update(data["settings"])
+                if isinstance(data.get("scores"), dict):
+                    for k, v in data["scores"].items():
+                        if k in cfg["scores"]:
+                            try:
+                                cfg["scores"][k] = round(float(v), 2)
+                            except (ValueError, TypeError):
+                                pass
+                if isinstance(data.get("whitelist"), list):
+                    cfg["whitelist"] = data["whitelist"]
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(cfg: dict):
+    atomic_write(CONFIG_FILE, json.dumps(cfg, indent=2) + "\n", mode=0o600, uid=0, gid=0)
+
+
+def service_is_active(unit: str) -> bool:
+    res = run_cmd(["systemctl", "is-active", unit], timeout=5)
+    return res.returncode == 0 and res.stdout.strip() == "active"
+
+
+def plugin_is_enabled() -> bool:
+    if not os.path.isfile(SA_V310_PRE):
+        return False
+    try:
+        with open(SA_V310_PRE, "r", encoding="utf-8") as f:
+            for line in f:
+                if re.match(r"^\s*loadplugin\s+Mail::SpamAssassin::Plugin::DCC\b", line):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def get_log_dir_stats() -> dict:
+    count = 0
+    total_bytes = 0
+    if os.path.isdir(DCC_LOG_DIR):
+        try:
+            with os.scandir(DCC_LOG_DIR) as it:
+                for entry in it:
+                    if entry.is_file():
+                        count += 1
+                        try:
+                            total_bytes += entry.stat().st_size
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    return {"file_count": count, "size_bytes": total_bytes}
+
+
+def parse_cdcc_info() -> dict:
+    info = {
+        "available": os.path.isfile(CDCC_BIN),
+        "threshold_ms": None,
+        "average_ms": None,
+        "total_servers": 0,
+        "working_servers": 0,
+        "servers": [],
+        "raw_error": "",
+    }
+    if not info["available"]:
+        info["raw_error"] = "cdcc binary not found"
+        return info
+
+    try:
+        res = run_cmd([CDCC_BIN, "info"], timeout=15)
+    except Exception as exc:
+        info["raw_error"] = str(exc)
+        return info
+
+    out = res.stdout or ""
+    if res.returncode != 0 and not out.strip():
+        info["raw_error"] = (res.stderr or "cdcc info failed").strip()
+        return info
+
+    in_greylist = False
+    cur_pool = ""
+    cur_srv = None
+
+    for raw_line in out.splitlines():
+        line = raw_line.rstrip()
+        if line.startswith("################"):
+            in_greylist = True
+            break
+        if in_greylist:
+            continue
+
+        m_sum = re.search(
+            r"([0-9.]+)\s+ms\s+threshold,\s+([0-9.]+)\s+ms\s+average\s+(\d+)\s+total,\s+(\d+)\s+working",
+            line,
+        )
+        if m_sum:
+            info["threshold_ms"] = float(m_sum.group(1))
+            info["average_ms"] = float(m_sum.group(2))
+            info["total_servers"] = int(m_sum.group(3))
+            info["working_servers"] = int(m_sum.group(4))
+            continue
+
+        # Pool header: e.g. "dcc1.dcc-servers.net,-      RTT+0 ms    anon"
+        m_pool = re.match(r"^([a-zA-Z0-9._\-:@]+),[^\s]*\s+RTT", line)
+        if m_pool:
+            cur_pool = m_pool.group(1)
+            cur_srv = None
+            continue
+
+        # Individual server line: "# *137.208.8.63,-   wuwien ID 1290"
+        m_srv = re.match(r"^#\s+(\*?)([0-9a-fA-F.:]+),[^\s]*(.*)$", line)
+        if m_srv:
+            selected = m_srv.group(1) == "*"
+            ip = m_srv.group(2)
+            rest = m_srv.group(3).strip()
+            srv_id = ""
+            srv_name = ""
+            m_id = re.search(r"^(.*?)\bID\s+(\d+)\s*$", rest)
+            if m_id:
+                srv_name = m_id.group(1).strip()
+                srv_id = m_id.group(2)
+            elif rest:
+                srv_name = rest
+            cur_srv = {
+                "pool": cur_pool,
+                "ip": ip,
+                "selected": selected,
+                "name": srv_name,
+                "server_id": srv_id,
+                "working": False,
+                "ok_pct": 0,
+                "rtt_ms": None,
+                "queue_ms": None,
+                "status": "unknown",
+            }
+            if cur_pool != "@":
+                info["servers"].append(cur_srv)
+            continue
+
+        if cur_srv is not None:
+            if "not answering" in line.lower():
+                cur_srv["working"] = False
+                cur_srv["status"] = "not answering"
+            else:
+                m_stat = re.search(r"(\d+)%\s+of\s+\d+\s+requests\s+ok\s+([0-9.]+)\+\d+\s+ms\s+RTT", line)
+                if m_stat:
+                    cur_srv["working"] = True
+                    cur_srv["ok_pct"] = int(m_stat.group(1))
+                    cur_srv["rtt_ms"] = round(float(m_stat.group(2)), 1)
+                    cur_srv["status"] = "ok"
+                    m_q = re.search(r"(\d+)\s+ms\s+queue\s+wait", line)
+                    if m_q:
+                        cur_srv["queue_ms"] = int(m_q.group(1))
+
+    return info
+
+
+def detect_initial_settings(cfg: dict):
+    """Reflect existing server state on --init-defaults without disrupting running mail."""
+    s = cfg["settings"]
+    s["enabled"] = service_is_active("adcc") and plugin_is_enabled()
+
+    if os.path.isfile(DCC_CONF):
+        try:
+            with open(DCC_CONF, "r", encoding="utf-8") as f:
+                txt = f.read()
+            m = re.search(r"^DCCIFD_LOG_AT=(.+)$", txt, flags=re.M)
+            if m:
+                val = m.group(1).strip().strip('"').strip("'")
+                if val in ALLOWED_LOG_AT:
+                    s["dcc_log_at"] = val
+                elif val == "$DCCM_LOG_AT":
+                    m2 = re.search(r"^DCCM_LOG_AT=(.+)$", txt, flags=re.M)
+                    v2 = m2.group(1).strip() if m2 else "5"
+                    s["dcc_log_at"] = v2 if v2 in ALLOWED_LOG_AT else "5"
+        except OSError:
+            pass
+
+    if os.path.isfile(SA_MS_CONF):
+        try:
+            with open(SA_MS_CONF, "r", encoding="utf-8") as f:
+                txt = f.read()
+            m_to = re.search(r"^\s*dcc_timeout\s+(\d+)", txt, flags=re.M)
+            if m_to:
+                s["dcc_timeout"] = max(3, min(30, int(m_to.group(1))))
+            s["dcc_add_header"] = bool(re.search(r"^\s*dcc_add_header\s+1\b", txt, flags=re.M))
+        except OSError:
+            pass
+
+    if os.path.isfile(SA_TUNING_CF):
+        try:
+            with open(SA_TUNING_CF, "r", encoding="utf-8") as f:
+                txt = f.read()
+            for rule_name, _rec, _def, _desc in SCORE_RULES_META:
+                m_sc = re.search(
+                    rf"^\s*score\s+{re.escape(rule_name)}\s+(?:[0-9.\-]+\s+){{1,3}}(-?[0-9.]+)\s*$",
+                    txt,
+                    flags=re.M,
+                )
+                if m_sc:
+                    cfg["scores"][rule_name] = round(float(m_sc.group(1)), 2)
+        except Exception:
+            pass
+
+
+def validate_whitelist_entry(entry_type: str, value: str) -> tuple:
+    et = (entry_type or "").strip().lower()
+    val = (value or "").strip()
+    if et not in WHITELIST_TYPES:
+        raise ValueError(f"Unsupported whitelist type: {et}")
+    if not val or "\n" in val or "\r" in val or "\t" in val or " " in val:
+        raise ValueError("Whitelist value cannot be empty or contain spaces/newlines.")
+
+    if et == "ip":
+        try:
+            net = ipaddress.ip_network(val, strict=False)
+            val = str(net) if "/" in val else str(net.network_address)
+        except ValueError:
+            raise ValueError(f"Invalid IP address or CIDR: {val}")
+    elif et in ("env_from", "from", "env_to"):
+        if not EMAIL_OR_DOM_RE.match(val):
+            raise ValueError(f"Invalid email/address value: {val}")
+        val = val.lower()
+    elif et == "mail_host":
+        if not HOST_RE.match(val):
+            raise ValueError(f"Invalid hostname/domain: {val}")
+        val = val.lower()
+    elif et == "list_id":
+        if not LIST_ID_RE.match(val):
+            raise ValueError(f"Invalid List-ID value: {val}")
+
+    return et, val
+
+
+def apply_dcc_conf_and_service(cfg: dict, apply_pool: bool = False):
+    s = cfg["settings"]
+    enabled = bool(s.get("enabled", True))
+    log_at = str(s.get("dcc_log_at", "NEVER")).upper()
+    if log_at not in ALLOWED_LOG_AT:
+        log_at = "NEVER"
+
+    # 1. Update /var/dcc/dcc_conf
+    if os.path.isfile(DCC_CONF):
+        with open(DCC_CONF, "r", encoding="utf-8") as f:
+            txt = f.read()
+
+        enable_val = "on" if enabled else "off"
+        if re.search(r"^DCCIFD_ENABLE=", txt, flags=re.M):
+            txt = re.sub(r"^DCCIFD_ENABLE=.*$", f"DCCIFD_ENABLE={enable_val}", txt, flags=re.M)
+        else:
+            txt += f"\nDCCIFD_ENABLE={enable_val}\n"
+
+        if re.search(r"^DCCIFD_LOG_AT=", txt, flags=re.M):
+            txt = re.sub(r"^DCCIFD_LOG_AT=.*$", f"DCCIFD_LOG_AT={log_at}", txt, flags=re.M)
+        else:
+            txt += f"\nDCCIFD_LOG_AT={log_at}\n"
+
+        try:
+            pf_uid = pwd.getpwnam("postfix").pw_uid
+        except KeyError:
+            pf_uid = 0
+        try:
+            mta_gid = grp.getgrnam("mtagroup").gr_gid
+        except KeyError:
+            mta_gid = 0
+
+        atomic_write(DCC_CONF, txt, mode=0o644, uid=pf_uid, gid=mta_gid)
+        if shutil.which("restorecon"):
+            run_cmd(["restorecon", DCC_CONF], timeout=5)
+
+    # Clean old dumps immediately if switched to NEVER
+    if log_at == "NEVER" and os.path.isdir(DCC_LOG_DIR):
+        try:
+            with os.scandir(DCC_LOG_DIR) as it:
+                for entry in it:
+                    if entry.is_file() and entry.name.startswith("msg."):
+                        try:
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+
+    # 2. Update /var/dcc/whiteclnt managed block
+    apply_whitelist(cfg)
+
+    # 3. Update server pool via cdcc if requested
+    if apply_pool and os.path.isfile(CDCC_BIN):
+        pool_mode = s.get("pool_mode", "default")
+        # Clear existing public pools first
+        for p in DEFAULT_PUBLIC_POOLS:
+            run_cmd([CDCC_BIN, f"delete {p}"], timeout=10)
+        prev_custom = (s.get("_applied_custom_host") or "").strip()
+        if prev_custom and prev_custom != (s.get("custom_host") or "").strip():
+            run_cmd([CDCC_BIN, f"delete {prev_custom}"], timeout=10)
+
+        if pool_mode == "custom":
+            chost = (s.get("custom_host") or "").strip()
+            cid = (s.get("custom_client_id") or "").strip()
+            cpw = s.get("custom_password") or ""
+            if not chost or not HOST_RE.match(chost):
+                raise ValueError("Invalid custom DCC server hostname/IP.")
+            run_cmd([CDCC_BIN, f"delete {chost}"], timeout=10)
+            if cid and cpw:
+                res = run_cmd([CDCC_BIN, f"add {chost} {cid} {cpw}"], timeout=15)
+            else:
+                res = run_cmd([CDCC_BIN, f"add {chost}"], timeout=15)
+            if res.returncode != 0:
+                raise RuntimeError(f"cdcc add failed: {res.stderr.strip() or res.stdout.strip()}")
+            s["_applied_custom_host"] = chost
+        else:
+            if prev_custom:
+                run_cmd([CDCC_BIN, f"delete {prev_custom}"], timeout=10)
+                s["_applied_custom_host"] = ""
+            for p in DEFAULT_PUBLIC_POOLS:
+                run_cmd([CDCC_BIN, f"add {p}"], timeout=10)
+
+    # 4. Update SpamAssassin v310.pre plugin loader
+    if os.path.isfile(SA_V310_PRE):
+        with open(SA_V310_PRE, "r", encoding="utf-8") as f:
+            v310 = f.read()
+        if enabled:
+            new_v310 = re.sub(
+                r"^\s*#\s*loadplugin\s+Mail::SpamAssassin::Plugin::DCC\b",
+                "loadplugin Mail::SpamAssassin::Plugin::DCC",
+                v310,
+                flags=re.M,
+            )
+        else:
+            new_v310 = re.sub(
+                r"^\s*loadplugin\s+Mail::SpamAssassin::Plugin::DCC\b",
+                "#loadplugin Mail::SpamAssassin::Plugin::DCC",
+                v310,
+                flags=re.M,
+            )
+        if new_v310 != v310:
+            atomic_write(SA_V310_PRE, new_v310, mode=0o644, uid=0, gid=0)
+            if shutil.which("restorecon"):
+                run_cmd(["restorecon", SA_V310_PRE], timeout=5)
+
+    # 5. Update /etc/MailScanner/spamassassin.conf DCC block
+    apply_sa_dcc_block(cfg)
+
+    # 6. Enable/start or stop/disable adcc.service
+    if enabled:
+        run_cmd(["systemctl", "enable", "adcc"], timeout=15)
+        res = run_cmd(["systemctl", "restart", "adcc"], timeout=25)
+        if res.returncode != 0:
+            raise RuntimeError(f"Failed to start adcc: {res.stderr.strip() or res.stdout.strip()}")
+    else:
+        if service_is_active("adcc"):
+            run_cmd(["systemctl", "stop", "adcc"], timeout=20)
+        run_cmd(["systemctl", "disable", "adcc"], timeout=10)
+
+
+def apply_whitelist(cfg: dict):
+    if not os.path.isfile(DCC_WHITECLNT):
+        return
+    with open(DCC_WHITECLNT, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+
+    m_start = "# BEGIN eFa-DCC managed whitelist\n"
+    m_end = "# END eFa-DCC managed whitelist\n"
+    cleaned = []
+    inside = False
+    for line in lines:
+        if line == m_start:
+            inside = True
+            continue
+        if line == m_end:
+            inside = False
+            continue
+        if not inside:
+            cleaned.append(line)
+
+    # Trim trailing blank lines cleanly
+    while cleaned and cleaned[-1].strip() == "":
+        cleaned.pop()
+
+    entries = cfg.get("whitelist") or []
+    if entries:
+        cleaned.append("\n")
+        cleaned.append(m_start)
+        for item in entries:
+            et = item.get("type", "")
+            val = item.get("value", "")
+            cmt = str(item.get("comment", "")).replace("\n", " ").strip()
+            prefix = WHITELIST_TYPES.get(et)
+            if prefix and val:
+                if cmt:
+                    cleaned.append(f"# {cmt}\n")
+                cleaned.append(f"{prefix}\t{val}\n")
+        cleaned.append(m_end)
+    else:
+        cleaned.append("\n")
+
+    try:
+        pf_uid = pwd.getpwnam("postfix").pw_uid
+    except KeyError:
+        pf_uid = 0
+    try:
+        mta_gid = grp.getgrnam("mtagroup").gr_gid
+    except KeyError:
+        mta_gid = 0
+
+    atomic_write(DCC_WHITECLNT, "".join(cleaned), mode=0o644, uid=pf_uid, gid=mta_gid)
+    if shutil.which("restorecon"):
+        run_cmd(["restorecon", DCC_WHITECLNT], timeout=5)
+
+
+def apply_sa_dcc_block(cfg: dict):
+    if not os.path.isfile(SA_MS_CONF):
+        return
+    s = cfg["settings"]
+    timeout_val = max(3, min(30, int(s.get("dcc_timeout", 10))))
+    add_hdr = bool(s.get("dcc_add_header", False))
+
+    block_lines = [
+        "#Begin eFa mods for dcc\n",
+        "\n",
+        "ifplugin Mail::SpamAssassin::Plugin::DCC\n",
+        "  dcc_home /var/dcc\n",
+        f"  dcc_dccifd_path {DCC_SOCKET}\n",
+        "  dcc_path /usr/bin/dccproc\n",
+        f"  dcc_timeout {timeout_val}\n",
+    ]
+    if add_hdr:
+        block_lines.append("  dcc_add_header 1\n")
+    block_lines.append("endif\n")
+    block_lines.append("\n")
+    block_lines.append("#End eFa mods for dcc\n")
+    new_block = "".join(block_lines)
+
+    with open(SA_MS_CONF, "r", encoding="utf-8") as f:
+        txt = f.read()
+
+    pattern = re.compile(r"#Begin eFa mods for dcc.*?#End eFa mods for dcc\n?", re.S)
+    if pattern.search(txt):
+        new_txt = pattern.sub(new_block, txt, count=1)
+    else:
+        new_txt = txt.rstrip() + "\n\n" + new_block
+
+    if new_txt != txt:
+        # Preserve symlink target if SA_MS_CONF is symlinked
+        real_path = os.path.realpath(SA_MS_CONF)
+        st = os.stat(real_path)
+        atomic_write(real_path, new_txt, mode=st.st_mode & 0o777, uid=st.st_uid, gid=st.st_gid)
+        if shutil.which("restorecon"):
+            run_cmd(["restorecon", real_path], timeout=5)
+
+
+def apply_scores(cfg: dict):
+    scores = cfg.get("scores") or default_scores()
+    lines = [
+        "# Managed by eFa-DCC — SpamAssassin DCC & Digest Score Tuning\n",
+        "ifplugin Mail::SpamAssassin::Plugin::DCC\n",
+    ]
+    for name, rec, _def, desc in SCORE_RULES_META:
+        if name == "DIGEST_MULTIPLE":
+            continue
+        val = round(max(-10.0, min(15.0, float(scores.get(name, rec)))), 2)
+        if name == "DCC_REPUT_00_12":
+            # Net-only score slightly stronger when Bayes is off, balanced with Bayes on
+            val_nobayes = round(min(val, val * 1.4) if val < 0 else val, 2)
+            lines.append(f"  score {name:<18} 0 {val_nobayes:.2f} 0 {val:.2f}\n")
+        else:
+            lines.append(f"  score {name:<18} 0 {val:.2f} 0 {val:.2f}\n")
+    lines.append("endif\n\n")
+
+    dm_val = round(max(-10.0, min(15.0, float(scores.get("DIGEST_MULTIPLE", 1.2)))), 2)
+    lines.append(f"score DIGEST_MULTIPLE 0 {dm_val:.2f} 0 {dm_val:.2f}\n")
+    new_content = "".join(lines)
+
+    backup = None
+    if os.path.isfile(SA_TUNING_CF):
+        with open(SA_TUNING_CF, "r", encoding="utf-8") as f:
+            backup = f.read()
+
+    atomic_write(SA_TUNING_CF, new_content, mode=0o644, uid=0, gid=0)
+    if shutil.which("restorecon"):
+        run_cmd(["restorecon", SA_TUNING_CF], timeout=5)
+
+    # Validate with spamassassin --lint and roll back if invalid
+    lint = run_cmd(["/usr/bin/spamassassin", "--lint"], timeout=30)
+    if lint.returncode != 0:
+        if backup is not None:
+            atomic_write(SA_TUNING_CF, backup, mode=0o644, uid=0, gid=0)
+        elif os.path.exists(SA_TUNING_CF):
+            os.unlink(SA_TUNING_CF)
+        raise RuntimeError(f"spamassassin --lint failed (rolled back): {(lint.stderr or lint.stdout).strip()}")
+
+
+def reload_mailscanner():
+    if service_is_active("mailscanner"):
+        res = run_cmd(["systemctl", "reload-or-restart", "mailscanner"], timeout=35)
+        if res.returncode != 0:
+            raise RuntimeError(f"mailscanner reload failed: {res.stderr.strip()}")
+
+
+def run_live_dcc_test() -> dict:
+    if not service_is_active("adcc"):
+        return {
+            "ok": False,
+            "tested_at": utc_now(),
+            "latency_ms": 0,
+            "header": "",
+            "detail": "adcc.service is not active. Enable DCC first.",
+        }
+    sample = (
+        "From: dcc-test@example.com\n"
+        "To: postmaster@example.com\n"
+        "Subject: EFA-NG DCC Connectivity Test\n"
+        "Date: Sat, 26 Dec 2026 12:00:00 +0000\n"
+        "Message-ID: <efa-dcc-test@example.com>\n\n"
+        "This is a synthetic test message for EFA-NG DCC diagnostics.\n"
+    )
+    t0 = time.monotonic()
+    env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": "/var/spool/postfix",
+        "LANG": "C.UTF-8",
+    }
+    try:
+        res = subprocess.run(
+            ["/usr/bin/spamassassin", "-D", "dcc", "-t"],
+            input=sample,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=25,
+            user="postfix",
+            group="mtagroup",
+            env=env,
+        )
+    except Exception:
+        res = subprocess.run(
+            ["/usr/bin/spamassassin", "-D", "dcc", "-t"],
+            input=sample,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=25,
+            env=env,
+        )
+    elapsed_ms = round((time.monotonic() - t0) * 1000)
+
+    combined = (res.stderr or "") + "\n" + (res.stdout or "")
+    header = ""
+    socket_used = False
+    dcc_dbg_lines = []
+    for line in combined.splitlines():
+        if "dbg: dcc:" in line:
+            dcc_dbg_lines.append(line.split("dbg: dcc:", 1)[1].strip())
+        if "connecting to local socket /var/dcc/dccifd" in line:
+            socket_used = True
+        m_hdr = re.search(r"dccifd (?:parsed|raw) response:\s*(X-DCC-[^\r\n]+)", line)
+        if m_hdr and not header:
+            header = m_hdr.group(1).strip()
+
+    if header:
+        return {
+            "ok": True,
+            "tested_at": utc_now(),
+            "latency_ms": elapsed_ms,
+            "socket_used": socket_used,
+            "header": header,
+            "detail": f"Connected via {'dccifd socket' if socket_used else 'dccproc'} and received valid metrics.",
+        }
+    hint = "; ".join(dcc_dbg_lines[-3:]) if dcc_dbg_lines else "Check UDP port 6277 outbound and adcc.service logs."
+    return {
+        "ok": False,
+        "tested_at": utc_now(),
+        "latency_ms": elapsed_ms,
+        "socket_used": socket_used,
+        "header": "",
+        "detail": f"No X-DCC metrics returned ({hint}).",
+    }
+
+
+def write_status(
+    cfg: dict,
+    last_ok: bool = True,
+    last_error: str = "",
+    last_message: str = "",
+    request_id: str = "",
+    last_test=None,
+):
+    s = cfg["settings"]
+    safe_settings = {
+        "enabled": bool(s.get("enabled", True)),
+        "dcc_timeout": int(s.get("dcc_timeout", 10)),
+        "dcc_log_at": str(s.get("dcc_log_at", "NEVER")),
+        "dcc_add_header": bool(s.get("dcc_add_header", False)),
+        "pool_mode": str(s.get("pool_mode", "default")),
+        "custom_host": str(s.get("custom_host", "")),
+        "custom_client_id": str(s.get("custom_client_id", "")),
+        "custom_has_password": bool(s.get("custom_password")),
+    }
+
+    # Preserve previous last_test if not refreshed in this call
+    prev_test = None
+    if last_test is None and os.path.isfile(STATUS_FILE):
+        try:
+            with open(STATUS_FILE, "r", encoding="utf-8") as f:
+                prev = json.load(f)
+            if isinstance(prev, dict):
+                prev_test = prev.get("last_test")
+        except Exception:
+            pass
+
+    cdcc_info = parse_cdcc_info()
+    log_stats = get_log_dir_stats()
+
+    rules_view = []
+    scores = cfg.get("scores") or default_scores()
+    for name, rec, sa_def, desc in SCORE_RULES_META:
+        rules_view.append({
+            "rule": name,
+            "score": round(float(scores.get(name, rec)), 2),
+            "recommended": rec,
+            "sa_default": sa_def,
+            "description": desc,
+        })
+
+    status_obj = {
+        "updated_at": utc_now(),
+        "last_request_id": request_id,
+        "last_ok": last_ok,
+        "last_error": last_error,
+        "last_message": last_message,
+        "runtime": {
+            "adcc_active": service_is_active("adcc"),
+            "plugin_enabled": plugin_is_enabled(),
+            "socket_exists": os.path.exists(DCC_SOCKET),
+            "log_files": log_stats["file_count"],
+            "log_bytes": log_stats["size_bytes"],
+            "working_servers": cdcc_info["working_servers"],
+            "total_servers": cdcc_info["total_servers"],
+            "average_ms": cdcc_info["average_ms"],
+            "threshold_ms": cdcc_info["threshold_ms"],
+            "whitelist_count": len(cfg.get("whitelist") or []),
+        },
+        "servers": cdcc_info["servers"],
+        "cdcc_error": cdcc_info["raw_error"],
+        "last_test": last_test if last_test is not None else prev_test,
+        "settings": safe_settings,
+        "rules": rules_view,
+        "whitelist": cfg.get("whitelist") or [],
+    }
+
+    try:
+        apache_gid = grp.getgrnam("apache").gr_gid
+    except KeyError:
+        apache_gid = 0
+
+    os.makedirs(HTTPD_STATE_DIR, exist_ok=True)
+    atomic_write(STATUS_FILE, json.dumps(status_obj, indent=2) + "\n", mode=0o644, uid=0, gid=apache_gid)
+    if shutil.which("restorecon"):
+        run_cmd(["restorecon", STATUS_FILE], timeout=5)
+    return status_obj
+
+
+def process_action(cfg: dict, action: str, payload: dict) -> tuple:
+    """Returns (message, needs_full_apply, apply_pool, needs_ms_reload, test_result)."""
+    s = cfg["settings"]
+
+    if action == "refresh_status":
+        return ("Refreshed live DCC status and cdcc server metrics.", False, False, False, None)
+
+    elif action == "test_dcc":
+        t_res = run_live_dcc_test()
+        if t_res["ok"]:
+            return (f"Live DCC test succeeded ({t_res['latency_ms']} ms): {t_res['header']}", False, False, False, t_res)
+        raise RuntimeError(t_res["detail"])
+
+    elif action == "clean_logs":
+        removed = 0
+        freed = 0
+        if os.path.isdir(DCC_LOG_DIR):
+            with os.scandir(DCC_LOG_DIR) as it:
+                for entry in it:
+                    if entry.is_file() and entry.name.startswith("msg."):
+                        try:
+                            freed += entry.stat().st_size
+                            os.unlink(entry.path)
+                            removed += 1
+                        except OSError:
+                            pass
+        kb = round(freed / 1024, 1)
+        return (f"Cleaned {removed} dump file(s) from /var/dcc/log ({kb} KB freed).", False, False, False, None)
+
+    elif action == "update_settings":
+        old_pool_sig = (s.get("pool_mode"), s.get("custom_host"), s.get("custom_client_id"), bool(payload.get("custom_password")))
+        s["enabled"] = bool(payload.get("enabled", True))
+        try:
+            s["dcc_timeout"] = max(3, min(30, int(payload.get("dcc_timeout", 10))))
+        except (ValueError, TypeError):
+            s["dcc_timeout"] = 10
+
+        log_at = str(payload.get("dcc_log_at", "NEVER")).upper()
+        if log_at not in ALLOWED_LOG_AT:
+            raise ValueError(f"Invalid DCCIFD_LOG_AT value: {log_at}")
+        s["dcc_log_at"] = log_at
+        s["dcc_add_header"] = bool(payload.get("dcc_add_header", False))
+
+        pool_mode = str(payload.get("pool_mode", "default")).lower()
+        if pool_mode not in ("default", "custom"):
+            pool_mode = "default"
+        s["pool_mode"] = pool_mode
+
+        chost = str(payload.get("custom_host", "")).strip()
+        cid = str(payload.get("custom_client_id", "")).strip()
+        cpw = str(payload.get("custom_password", ""))
+        if pool_mode == "custom":
+            if not chost or not HOST_RE.match(chost):
+                raise ValueError("Invalid custom DCC server hostname or IP.")
+            if cid and not CLIENT_ID_RE.match(cid):
+                raise ValueError("Invalid DCC Client ID.")
+            if "\n" in cpw or "\r" in cpw or " " in cpw:
+                raise ValueError("DCC password cannot contain spaces or newlines.")
+        s["custom_host"] = chost
+        s["custom_client_id"] = cid
+        if cpw:
+            s["custom_password"] = cpw
+
+        new_pool_sig = (s.get("pool_mode"), s.get("custom_host"), s.get("custom_client_id"), bool(cpw))
+        pool_changed = (old_pool_sig != new_pool_sig) or bool(payload.get("force_pool_apply"))
+        return ("Updated DCC service & SpamAssassin settings.", True, pool_changed, True, None)
+
+    elif action == "update_scores":
+        raw_scores = payload.get("scores") or {}
+        if not isinstance(raw_scores, dict):
+            raise ValueError("Invalid scores payload.")
+        for name, rec, _def, _desc in SCORE_RULES_META:
+            if name in raw_scores:
+                try:
+                    val = float(raw_scores[name])
+                except (ValueError, TypeError):
+                    raise ValueError(f"Invalid numeric score for {name}.")
+                if val < -10.0 or val > 15.0:
+                    raise ValueError(f"Score for {name} must be between -10.0 and 15.0.")
+                cfg["scores"][name] = round(val, 2)
+        return ("Updated DCC & Digest SpamAssassin scores (lint verified).", False, False, True, None)
+
+    elif action == "add_whitelist":
+        et, val = validate_whitelist_entry(payload.get("type", ""), payload.get("value", ""))
+        cmt = str(payload.get("comment", "")).replace("\n", " ").strip()[:160]
+        wl = cfg.setdefault("whitelist", [])
+        for existing in wl:
+            if existing.get("type") == et and existing.get("value", "").lower() == val.lower():
+                raise ValueError(f"Whitelist entry ({et}: {val}) already exists.")
+        wl.append({
+            "type": et,
+            "value": val,
+            "comment": cmt,
+            "added_at": utc_now(),
+        })
+        return (f"Added DCC whitelist entry: {et} = {val}.", True, False, False, None)
+
+    elif action == "delete_whitelist":
+        et = str(payload.get("type", "")).strip().lower()
+        val = str(payload.get("value", "")).strip().lower()
+        wl = cfg.get("whitelist") or []
+        new_wl = [x for x in wl if not (x.get("type") == et and str(x.get("value", "")).lower() == val)]
+        if len(new_wl) == len(wl):
+            raise ValueError("Whitelist entry not found.")
+        cfg["whitelist"] = new_wl
+        return (f"Removed DCC whitelist entry: {et} = {val}.", True, False, False, None)
+
+    else:
+        raise ValueError(f"Unknown action: {action}")
+
+
+def handle_apply_pending() -> int:
+    cfg = load_config()
+    if not os.path.isfile(PENDING_FILE):
+        write_status(cfg, last_ok=True, last_message="No pending changes.")
+        return 0
+
+    req_id = ""
+    raw = ""
+    try:
+        with open(PENDING_FILE, "r", encoding="utf-8") as f:
+            raw = f.read()
+    finally:
+        try:
+            os.unlink(PENDING_FILE)
+        except OSError:
+            pass
+
+    try:
+        req = json.loads(raw)
+        req_id = str(req.get("request_id", ""))
+        action = str(req.get("action", ""))
+        payload = req.get("payload") or {}
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid payload.")
+
+        msg, needs_dcc_apply, apply_pool, needs_ms_reload, test_res = process_action(cfg, action, payload)
+
+        if action == "update_scores":
+            save_config(cfg)
+            apply_scores(cfg)
+            if needs_ms_reload:
+                reload_mailscanner()
+        elif needs_dcc_apply:
+            save_config(cfg)
+            apply_dcc_conf_and_service(cfg, apply_pool=apply_pool)
+            if needs_ms_reload:
+                reload_mailscanner()
+
+        write_status(cfg, last_ok=True, last_error="", last_message=msg, request_id=req_id, last_test=test_res)
+        return 0
+    except Exception as exc:
+        write_status(cfg, last_ok=False, last_error=str(exc), last_message="", request_id=req_id)
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("ERROR: eFa-DCC must be run as root.", file=sys.stderr)
+        return 1
+
+    parser = argparse.ArgumentParser(description="EFA-NG DCC (Distributed Checksum Clearinghouses) Manager")
+    parser.add_argument("--init-defaults", action="store_true", help="Initialize config and status JSON without disrupting services")
+    parser.add_argument("--status", action="store_true", help="Show live DCC status")
+    parser.add_argument("--json", action="store_true", help="Output status in JSON")
+    parser.add_argument("--test", action="store_true", help="Run live SpamAssassin -> dccifd connectivity test")
+    parser.add_argument("--clean-logs", action="store_true", help="Clean /var/dcc/log/msg.* dump files")
+    parser.add_argument("--enable", action="store_true", help="Enable DCC (adcc + SA plugin)")
+    parser.add_argument("--disable", action="store_true", help="Disable DCC (adcc + SA plugin)")
+    parser.add_argument("--apply", action="store_true", help="Apply current /etc/eFa/dcc.json configuration")
+    parser.add_argument("--apply-pending", action="store_true", help="Process pending request from MailWatch-NG Web UI")
+
+    args = parser.parse_args()
+
+    if args.apply_pending:
+        return handle_apply_pending()
+
+    if args.init_defaults:
+        if not os.path.isfile(CONFIG_FILE):
+            cfg = default_config()
+            detect_initial_settings(cfg)
+            save_config(cfg)
+        else:
+            cfg = load_config()
+        write_status(cfg, last_ok=True, last_message="Initialized.")
+        return 0
+
+    cfg = load_config()
+
+    if args.status:
+        st = write_status(cfg, last_ok=True)
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            rt = st["runtime"]
+            s = st["settings"]
+            print(f"adcc.service   : {'active' if rt['adcc_active'] else 'inactive'} (socket: {'present' if rt['socket_exists'] else 'missing'})")
+            print(f"SA DCC Plugin  : {'enabled' if rt['plugin_enabled'] else 'disabled'} (timeout: {s['dcc_timeout']}s)")
+            print(f"DCC Servers    : {rt['working_servers']} working / {rt['total_servers']} total (avg RTT: {rt['average_ms']} ms)")
+            print(f"DCCIFD_LOG_AT  : {s['dcc_log_at']} (dump files: {rt['log_files']}, {round(rt['log_bytes']/1024, 1)} KB)")
+            print(f"Whitelist Rules: {rt['whitelist_count']}")
+        return 0
+
+    if args.test:
+        res = run_live_dcc_test()
+        write_status(cfg, last_ok=res["ok"], last_message=res["detail"], last_test=res)
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+
+    try:
+        if args.clean_logs:
+            msg, *_ = process_action(cfg, "clean_logs", {})
+            write_status(cfg, last_ok=True, last_message=msg)
+            print(msg)
+            return 0
+
+        if args.enable or args.disable:
+            cfg["settings"]["enabled"] = bool(args.enable)
+            save_config(cfg)
+            apply_dcc_conf_and_service(cfg, apply_pool=False)
+            reload_mailscanner()
+            msg = "DCC enabled." if args.enable else "DCC disabled."
+            write_status(cfg, last_ok=True, last_message=msg)
+            print(msg)
+            return 0
+
+        if args.apply:
+            save_config(cfg)
+            apply_dcc_conf_and_service(cfg, apply_pool=False)
+            apply_scores(cfg)
+            reload_mailscanner()
+            write_status(cfg, last_ok=True, last_message="Applied DCC configuration.")
+            print("DCC configuration applied.")
+            return 0
+
+        parser.print_help()
+        return 0
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

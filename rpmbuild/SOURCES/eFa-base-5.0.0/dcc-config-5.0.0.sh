@@ -37,7 +37,9 @@ cat >> /etc/MailScanner/spamassassin.conf << 'EOF'
 
 ifplugin Mail::SpamAssassin::Plugin::DCC
   dcc_home /var/dcc
+  dcc_dccifd_path /var/dcc/dccifd
   dcc_path /usr/bin/dccproc
+  dcc_timeout 10
 endif 
 
 #End eFa mods for dcc
@@ -47,6 +49,7 @@ EOF
 sed -i '/^DCCIFD_ENABLE=/ c\DCCIFD_ENABLE=on' /var/dcc/dcc_conf
 sed -i '/^DBCLEAN_LOGDAYS=/ c\DBCLEAN_LOGDAYS=1' /var/dcc/dcc_conf
 sed -i '/^DCCIFD_LOGDIR=/ c\DCCIFD_LOGDIR="/var/dcc/log"' /var/dcc/dcc_conf
+sed -i '/^DCCIFD_LOG_AT=/ c\DCCIFD_LOG_AT=NEVER' /var/dcc/dcc_conf
 chown postfix:mtagroup /var/dcc
 
 # SELinux configuration for DCC

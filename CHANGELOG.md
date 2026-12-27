@@ -5,6 +5,30 @@ All notable changes to the EFA-NG (Email Filter Appliance - Next Generation) pro
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.0.12] - 2026-12-27
+
+### Added
+- **DCC (Distributed Checksum Clearinghouses) Management UI & CLI (`/usr/sbin/eFa-DCC`, `dcc.php`)**:
+  - **MailWatch-NG Web UI (*Tools and Links → DCC Management*)**: Live `dccifd` daemon status, Unix socket health, `cdcc` server reachability diagnostics, live `spamassassin -D dcc -t` verification test, `/var/dcc/whiteclnt` allowlist CRUD (`ip`, `env_from`, `from`, `substitute`), `DCCIFD_LOG_AT` dump control (default `NEVER` to prevent `/var/dcc/log` disk bloat), and custom SpamAssassin DCC score tuning (`/etc/mail/spamassassin/98_efa_dcc_tuning.cf` with automatic `spamassassin --lint` validation).
+  - **Privilege Separation & SELinux Enforcing**: Uses `systemd` path activation (`efa-dcc-apply.path` / `efa-dcc-apply.service`) watching `/var/lib/httpd/efa-dcc.pending.json` (`0600`) with zero `sudo` for Apache and zero SELinux AVC denials.
+- **3 New MailWatch-NG Analytics Reports**:
+  - **SPF / DKIM / DMARC Authentication (`rep_auth_stats.php`)**: Combines `Authentication-Results` headers and SpamAssassin auth rules into pass/fail/softfail/none KPIs, Triple-Pass rate, 30-day ECharts trend, failing sender domains (e.g. `example.com`) with drill-down & CSV export, and recent failing messages with 5 filter tabs.
+  - **Bayes & Learning Health (`rep_bayes_stats.php`)**: Full `BAYES_00`–`BAYES_999` probability bucket precision breakdown, autolearn (`spam` / `ham`) and manual `sa-learn` activity trends, Bayes DB corpus health metrics (`ntokens`, `nspam`, `nham`), and clickable drill-down per bucket.
+  - **Quarantine, Releases & False Positives (`rep_quarantine_fp.php`)**: Tracks quarantined volume, release/FP rate, manual `sa-learn` actions, dual-axis daily trend, Top SpamAssassin rules present in released/FP messages (with FP rate % for rule tuning), top released sender domains (allowlist candidates), and recent release/learning log with direct `detail.php` links.
+- **Cross-Report UX Upgrades (`filter.inc.php`, `reports.php`, `functions.php`)**:
+  - **Quick Date Range Presets**: One-click `Today | 7d | 30d | 90d | All` buttons directly in the global report filter bar, preserving all other active filters.
+  - **CSRF-Safe Rule / Domain / Virus Drill-Down**: Clicking any rule, domain, Bayes bucket, or virus signature in SA Rule Hits, DNSBL/RBL Stats, DCC Stats, Auth Stats, Bayes Health, Quarantine FP, Virus Report, Top Viruses, or MCP Rule Hits opens `rep_message_listing.php` pre-filtered to those exact messages.
+- **Multi-Version Upgrade `NEW` Badges & Top-Level Menu Highlighting (`functions.php`, `eFa-Configure`, `MailWatch.spec`, `eFa5.spec`)**:
+  - Top-level navigation menus (`Reports`, `Tools & Links`, Global Admin Gear ⚙️) automatically display a compact **`NEW`** badge whenever any child page contains newly introduced features.
+  - Upgrading across multiple releases (e.g. `6.0.10` → `6.0.12`) now records the previous version (`/var/cache/mailwatch/previous_version` & `/etc/eFa-Previous-Version`) and preserves **`NEW`** badges for all skipped intermediate releases (`prev < intro <= cur`) in both MailWatch-NG and `eFa-Configure`, clearing automatically on the next version upgrade.
+
+### Improved
+- **Modernized Legacy Reports (ECharts + KPIs + Drill-Down + CSV)**:
+  - **SpamAssassin Score Distribution (`rep_sa_score_dist.php`)**: Interactive ECharts color-coded histogram (`Clean` / `Grey Zone` / `Spam` / `High Spam`) with vertical `Required` and `High Spam` threshold markers, Grey Zone KPIs, and cumulative score table.
+  - **Virus Report (`rep_viruses.php`) & Top Viruses (`rep_top_viruses.php`)**: Replaced legacy yellow tables with KPI cards, ECharts daily trend, Top 10/15 horizontal bar & donut charts, live search, multi-scanner parser with `auto` fallback, drill-down, CSV export, and clean empty state.
+  - **MCP Rule Hits (`rep_mcp_rule_hits.php`)**: Fixed uninitialized `$count` bug and N+1 `mcp_rules` queries; rebuilt with KPI cards, ECharts Top 15 stacked bar chart, live search, drill-down, CSV export, and clean empty state.
+- **DCC Defaults (`dcc-config-5.0.0.sh`, `update.sh`)**: Sets `DCCIFD_LOG_AT=NEVER` by default on fresh installs and configures explicit `dcc_dccifd_path /var/dcc/dccifd` for reliable SpamAssassin integration.
+
 ## [6.0.11] - 2026-12-26
 
 ### Added

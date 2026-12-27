@@ -122,6 +122,13 @@ if [ -f /etc/MailScanner/archives.filename.rules.conf ] && ! grep -q '\.p7s' /et
     sed -i '/Deny all other double file extensions/i # Allow digitally signed documents (DocNet, SED)\nallow\t\\.(pdf|docx?|xlsx?|xml)\\.(p7s|asice?)$\t-\t-\nallow\t\\.(p7s|asice?)\\.(pdf|docx?|xlsx?|xml)$\t-\t-\nallow\t\\.p7s$\t-\t-\n' /etc/MailScanner/archives.filename.rules.conf 2>/dev/null || true
 fi
 
+# Disable full message body dumps in /var/dcc/log (avoids excessive I/O, privacy exposure, and slow restorecon)
+if [ -f /var/dcc/dcc_conf ] && grep -qE '^DCCIFD_LOG_AT="\$DCCM_LOG_AT"$' /var/dcc/dcc_conf; then
+    sed -i 's|^DCCIFD_LOG_AT=.*|DCCIFD_LOG_AT=NEVER|' /var/dcc/dcc_conf 2>/dev/null || true
+    find /var/dcc/log -maxdepth 1 -type f -name 'msg.*' -delete 2>/dev/null || true
+    systemctl restart adcc >/dev/null 2>&1 || true
+fi
+
 # DCC SELinux file contexts
 if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce)" != "Disabled" ] && command -v semanage >/dev/null 2>&1; then
     semanage fcontext -a -t initrc_exec_t '/var/dcc/libexec/rcDCC' 2>/dev/null || true
@@ -177,6 +184,15 @@ fi
 if [[ -f /usr/lib/systemd/system/efa-sasl-apply.path ]]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable --now efa-sasl-apply.path >/dev/null 2>&1 || true
+fi
+
+# Initialize eFa-DCC (status JSON + MailWatch-NG apply watcher)
+if [[ -x /usr/sbin/eFa-DCC ]]; then
+    /usr/sbin/eFa-DCC --init-defaults >/dev/null 2>&1 || true
+fi
+if [[ -f /usr/lib/systemd/system/efa-dcc-apply.path ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now efa-dcc-apply.path >/dev/null 2>&1 || true
 fi
 
 if [[ ! -e /etc/sysconfig/eFa-Daily-DMARC ]]; then

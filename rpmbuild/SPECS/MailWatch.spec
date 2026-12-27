@@ -26,9 +26,9 @@
 #-----------------------------------------------------------------------------#
 Summary:       MailWatch Web Front-End for MailScanner (EFA-NG Fork)
 Name:          MailWatch
-Version:       6.0.11
+Version:       6.0.12
 Epoch:         1
-Release:       7.eFa%{?dist}
+Release:       1.eFa%{?dist}
 License:       GNU GPL v2
 Group:         Applications/Utilities
 URL:           https://github.com/kit400/MailWatch-NG
@@ -103,7 +103,18 @@ mkdir -p %{buildroot}%{_localstatedir}/cache/mailwatch/dash_cache
 cp -f %{buildroot}%{_localstatedir}/www/html/mailscanner/favicon.ico %{buildroot}%{_localstatedir}/www/html/favicon.ico
 
 %pre
-# Nothing to do
+# Record previous MailWatch version on upgrade so NEW badges remain visible across
+# multi-version jumps (e.g. 6.0.10 -> 6.0.12 keeps 6.0.11 & 6.0.12 badges).
+# Same-version rebuilds (e.g. 6.0.12-1 -> 6.0.12-2) preserve the existing record.
+if [ "$1" -ge 2 ] && [ -f %{_localstatedir}/www/html/mailscanner/functions.php ]; then
+    OLD_MW_VER=$(sed -n "/function mailwatch_version()/,/}/s/.*return[[:space:]]*['\"]\([0-9][0-9.]*\)['\"].*/\1/p" %{_localstatedir}/www/html/mailscanner/functions.php 2>/dev/null | head -n 1)
+    NEW_MW_VER=$(echo "%{version}" | sed 's/[^0-9.].*$//')
+    if [ -n "$OLD_MW_VER" ] && [ -n "$NEW_MW_VER" ] && [ "$OLD_MW_VER" != "$NEW_MW_VER" ]; then
+        mkdir -p %{_localstatedir}/cache/mailwatch 2>/dev/null || true
+        echo "$OLD_MW_VER" > %{_localstatedir}/cache/mailwatch/previous_version
+        chmod 0644 %{_localstatedir}/cache/mailwatch/previous_version 2>/dev/null || true
+    fi
+fi
 
 %post
 # Permissions

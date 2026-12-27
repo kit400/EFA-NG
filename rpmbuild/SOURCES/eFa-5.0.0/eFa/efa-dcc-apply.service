@@ -1,0 +1,8 @@
+[Unit]
+Description=Apply pending EFA-NG DCC configuration updates
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/eFa-DCC --apply-pending
+StandardOutput=journal
+StandardError=journal

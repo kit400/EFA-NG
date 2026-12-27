@@ -84,10 +84,41 @@ eFaVERSION="$(head -n 1 /etc/eFa-Version 2>/dev/null || echo '6.0.6')"
 trap '' SIGINT SIGQUIT SIGTSTP
 
 # Helper functions
+efa_ver_cmp() {
+  local i v1 v2
+  IFS=. read -ra v1 <<< "$1"
+  IFS=. read -ra v2 <<< "$2"
+  local len=${#v1[@]}
+  (( ${#v2[@]} > len )) && len=${#v2[@]}
+  for ((i=0; i<len; i++)); do
+    local n1=$((10#${v1[i]:-0}))
+    local n2=$((10#${v2[i]:-0}))
+    if (( n1 < n2 )); then echo -1; return 0; fi
+    if (( n1 > n2 )); then echo 1; return 0; fi
+  done
+  echo 0
+}
+
 efa_is_new_in() {
-  local intro="$1"
-  local cur="${eFaVERSION%%-*}"
-  [[ "$cur" == "$intro" ]]
+  local intro="${1#eFa-}"
+  intro="${intro%%-*}"
+  local cur="${eFaVERSION#eFa-}"
+  cur="${cur%%-*}"
+  [[ -z "$cur" || -z "$intro" ]] && return 1
+
+  local prev=""
+  if [[ -r /etc/eFa-Previous-Version ]]; then
+    prev="$(head -n 1 /etc/eFa-Previous-Version 2>/dev/null | tr -d '[:space:]')"
+    prev="${prev#eFa-}"
+    prev="${prev%%-*}"
+  fi
+
+  if [[ -n "$prev" && "$prev" =~ ^[0-9]+(\.[0-9]+)*$ ]] && [[ "$(efa_ver_cmp "$prev" "$cur")" -eq -1 ]]; then
+    [[ "$(efa_ver_cmp "$intro" "$prev")" -eq 1 && "$(efa_ver_cmp "$intro" "$cur")" -le 0 ]]
+    return $?
+  fi
+
+  [[ "$(efa_ver_cmp "$intro" "$cur")" -eq 0 ]]
 }
 
 efa_new_badge() {

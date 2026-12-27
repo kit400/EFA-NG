@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for pending EFA-NG DCC configuration updates from MailWatch-NG
+
+[Path]
+PathExists=/var/lib/httpd/efa-dcc.pending.json
+Unit=efa-dcc-apply.service
+
+[Install]
+WantedBy=multi-user.target
