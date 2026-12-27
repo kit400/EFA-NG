@@ -11,6 +11,7 @@
 import argparse
 import base64
 import datetime
+import fcntl
 import gzip
 import hashlib
 import hmac
@@ -36,6 +37,7 @@ SA_PLUGIN_PATH = "/etc/mail/spamassassin/EfaCommunityIntel.pm"
 MW_CONFIG_PATH = "/etc/eFa/MailWatch-Config"
 DCC_WHITECLNT_PATH = "/var/dcc/whiteclnt"
 EFA_VERSION_PATH = "/etc/eFa-Version"
+LOCK_PATH = "/run/efa-threatintel.lock"
 
 DEFAULT_API_URL = "https://efa-ng.space.ua/api/v1/threat"
 EMBEDDED_PUBKEY_B64 = "B06PbcuQ5tf/b+PJHWSwwJK5qft8Imbuuf+wCSaGN00="
@@ -116,7 +118,7 @@ def load_config() -> dict:
 
 def save_config(cfg: dict) -> None:
     os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-    tmp = CONFIG_PATH + ".tmp"
+    tmp = f"{CONFIG_PATH}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, indent=2, sort_keys=True)
         fh.write("\n")
@@ -183,12 +185,12 @@ def read_mw_db_password() -> str:
 def query_mailwatch_sql(sql: str) -> list:
     pw = read_mw_db_password()
     env = os.environ.copy()
-    cmd = ["mysql", "--batch", "--skip-column-names", "--default-character-set=utf8mb4", "mailscanner"]
     if pw:
-        cmd.insert(1, "-umailwatch")
+        # --no-defaults prevents /root/.my.cnf [client] password from overriding MYSQL_PWD
+        cmd = ["mysql", "--no-defaults", "-umailwatch", "--batch", "--skip-column-names", "--default-character-set=utf8mb4", "mailscanner"]
         env["MYSQL_PWD"] = pw
     else:
-        cmd.insert(1, "-uroot")
+        cmd = ["mysql", "-uroot", "--batch", "--skip-column-names", "--default-character-set=utf8mb4", "mailscanner"]
     try:
         proc = subprocess.run(cmd, input=sql, text=True, capture_output=True, timeout=20, env=env)
         if proc.returncode != 0:
@@ -481,7 +483,7 @@ def fetch_and_apply_feed(cfg: dict) -> dict:
 def rebuild_local_sqlite(entries: list) -> None:
     os.makedirs(DATA_DIR, exist_ok=True)
     os.chmod(DATA_DIR, 0o755)
-    tmp_db = SQLITE_PATH + ".tmp"
+    tmp_db = f"{SQLITE_PATH}.tmp.{os.getpid()}"
     if os.path.exists(tmp_db):
         os.unlink(tmp_db)
 
@@ -560,7 +562,7 @@ endif
         with open(SA_CONF_PATH, "r", encoding="utf-8") as fh:
             backup = fh.read()
 
-    tmp = SA_CONF_PATH + ".tmp"
+    tmp = f"{SA_CONF_PATH}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(content)
     os.chmod(tmp, 0o644)
@@ -684,7 +686,7 @@ def write_status_json(cfg: dict, extra: dict = None) -> dict:
         status.update(extra)
 
     os.makedirs(os.path.dirname(STATUS_PATH), exist_ok=True)
-    tmp = STATUS_PATH + ".tmp"
+    tmp = f"{STATUS_PATH}.tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(status, fh, indent=2)
         fh.write("\n")
@@ -858,6 +860,30 @@ def main() -> int:
     ap.add_argument("--test-lookup", metavar="IP", help="Look up IP in local reputation SQLite DB")
     ap.add_argument("--reset-node", action="store_true", help="Rotate anonymous UUIDv4 node identity")
     args = ap.parse_args()
+
+    needs_lock = bool(
+        args.init_defaults or args.process_pending or args.set_mode or args.reset_node or args.sync
+    )
+    lock_fh = None
+    if needs_lock:
+        try:
+            lock_fh = open(LOCK_PATH, "a+", encoding="utf-8")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            lock_fh = None
+
+    try:
+        return _dispatch(args)
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                lock_fh.close()
+            except OSError:
+                pass
+
+
+def _dispatch(args) -> int:
 
     if args.init_defaults:
         os.makedirs(DATA_DIR, exist_ok=True)
