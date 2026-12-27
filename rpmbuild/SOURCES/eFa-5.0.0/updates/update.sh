@@ -195,6 +195,16 @@ if [[ -f /usr/lib/systemd/system/efa-dcc-apply.path ]]; then
     systemctl enable --now efa-dcc-apply.path >/dev/null 2>&1 || true
 fi
 
+# Initialize eFa-ThreatIntel (Community Threat Intelligence agent, timer & watcher)
+if [[ -x /usr/sbin/eFa-ThreatIntel ]]; then
+    /usr/sbin/eFa-ThreatIntel --init-defaults >/dev/null 2>&1 || true
+fi
+if [[ -f /usr/lib/systemd/system/efa-threatintel-apply.path ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now efa-threatintel-apply.path >/dev/null 2>&1 || true
+    systemctl enable --now efa-threatintel-sync.timer >/dev/null 2>&1 || true
+fi
+
 if [[ ! -e /etc/sysconfig/eFa-Daily-DMARC ]]; then
   echo 'SENDREPORTS="yes"' > /etc/sysconfig/eFa-Daily-DMARC
 fi

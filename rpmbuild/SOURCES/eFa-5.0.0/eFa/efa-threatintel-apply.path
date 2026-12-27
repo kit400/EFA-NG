@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for pending EFA-NG Community Threat Intelligence changes from MailWatch-NG
+
+[Path]
+PathExists=/var/lib/httpd/efa-threatintel.pending.json
+Unit=efa-threatintel-apply.service
+
+[Install]
+WantedBy=multi-user.target

@@ -28,6 +28,7 @@ shopt -s extglob
 . /var/eFa/lib/eFa-Configure/func_systemrestore
 . /var/eFa/lib/eFa-Configure/func_recovermariadb
 . /var/eFa/lib/eFa-Configure/func_spamsettings
+[ -f /var/eFa/lib/eFa-Configure/func_threatintel ] && . /var/eFa/lib/eFa-Configure/func_threatintel
 . /var/eFa/lib/eFa-Configure/func_virussettings
 . /var/eFa/lib/eFa-Configure/func_askcleandeliver
 . /var/eFa/lib/eFa-Configure/func_asknonspam
@@ -425,10 +426,14 @@ show_modern_menu() {
   if efa_is_new_in "6.0.11"; then
     mail_item_modern="  7) Mail Settings / SASL \E[1;30;42m NEW \E[00m   "
   fi
+  local spam_item_modern="  8) Spam Filter Settings         "
+  if efa_is_new_in "6.1.0"; then
+    spam_item_modern="  8) Spam Filter Settings \E[1;30;42m NEW \E[00m   "
+  fi
   echo -e " ${bold}┌─ SYSTEM & NETWORK ───────────────┐  ┌─ MAIL & FILTERING ───────────────┐${clean}"
   echo -e " ${bold}│${clean}  1) Shell Access (Bash)          ${bold}│  │${clean}  6) MailWatch Settings           ${bold}│${clean}"
   echo -e " ${bold}│${clean}  2) Reboot System                ${bold}│  │${clean}${mail_item_modern}${bold}│${clean}"
-  echo -e " ${bold}│${clean}  3) Halt / Power Off             ${bold}│  │${clean}  8) Spam Filter Settings         ${bold}│${clean}"
+  echo -e " ${bold}│${clean}  3) Halt / Power Off             ${bold}│  │${clean}${spam_item_modern}${bold}│${clean}"
   echo -e " ${bold}│${clean}  4) IP & DNS Settings            ${bold}│  │${clean} 11) Virus & Clean Delivery       ${bold}│${clean}"
   echo -e " ${bold}│${clean}  5) System Tunables              ${bold}│  │${clean} 16) DKIM and DMARC Wizard        ${bold}│${clean}"
   echo -e " ${bold}└──────────────────────────────────┘  └──────────────────────────────────┘${clean}"
@@ -466,9 +471,13 @@ show_classic_menu() {
   if efa_is_new_in "6.0.11"; then
     mail_item_classic="7) Mail Settings / SASL \E[1;30;42m NEW \E[00m         "
   fi
+  local spam_item_classic="8) Spam Settings                      "
+  if efa_is_new_in "6.1.0"; then
+    spam_item_classic="8) Spam Settings \E[1;30;42m NEW \E[00m                "
+  fi
   echo -e "6) MailWatch Settings                 16) DKIM and DMARC"
   echo -e "${mail_item_classic}17) Webmin"
-  echo -e "8) Spam Settings                      18) Fail2Ban"
+  echo -e "${spam_item_classic}18) Fail2Ban"
   echo -e "9) MariaDB Recovery                   19) Auto-Backup settings"
   echo -e "                                      20) Firewall & Access Control"
   echo -e ""
@@ -493,6 +502,10 @@ func_tui_menu() {
   if efa_is_new_in "6.0.11"; then
     mail_item_tui="Mail Settings (Relay/Domains/SASL) [NEW]"
   fi
+  local spam_item_tui="Spam Filter Settings"
+  if efa_is_new_in "6.1.0"; then
+    spam_item_tui="Spam Filter Settings (Threat Intel) [NEW]"
+  fi
   while true; do
     CHOICE=$(whiptail --title "EFA-NG Configuration Console" \
       --backtitle "EFA-NG Project (https://efa-ng.space.ua | Support: https://t.me/EFA_NG)" \
@@ -504,7 +517,7 @@ func_tui_menu() {
       "5"  "System Tunables (Threads)" \
       "6"  "MailWatch Settings" \
       "7"  "$mail_item_tui" \
-      "8"  "Spam Filter Settings" \
+      "8"  "$spam_item_tui" \
       "9"  "MariaDB Database Recovery" \
       "10" "Apache & HTTPS Settings" \
       "11" "Virus & Clean Delivery Settings" \

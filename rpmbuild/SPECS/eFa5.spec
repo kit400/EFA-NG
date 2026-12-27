@@ -436,6 +436,7 @@ mv eFa/eFa-Configure $RPM_BUILD_ROOT%{_sbindir}
 [ -f eFa/eFa-DNSBL ] && mv eFa/eFa-DNSBL $RPM_BUILD_ROOT%{_sbindir}
 [ -f eFa/eFa-SASL ] && mv eFa/eFa-SASL $RPM_BUILD_ROOT%{_sbindir}
 [ -f eFa/eFa-DCC ] && mv eFa/eFa-DCC $RPM_BUILD_ROOT%{_sbindir}
+[ -f eFa/eFa-ThreatIntel ] && mv eFa/eFa-ThreatIntel $RPM_BUILD_ROOT%{_sbindir}
 mkdir -p $RPM_BUILD_ROOT%{_unitdir}
 [ -f eFa/efa-dnsbl-apply.path ] && mv eFa/efa-dnsbl-apply.path $RPM_BUILD_ROOT%{_unitdir}/efa-dnsbl-apply.path
 [ -f eFa/efa-dnsbl-apply.service ] && mv eFa/efa-dnsbl-apply.service $RPM_BUILD_ROOT%{_unitdir}/efa-dnsbl-apply.service
@@ -443,8 +444,16 @@ mkdir -p $RPM_BUILD_ROOT%{_unitdir}
 [ -f eFa/efa-sasl-apply.service ] && mv eFa/efa-sasl-apply.service $RPM_BUILD_ROOT%{_unitdir}/efa-sasl-apply.service
 [ -f eFa/efa-dcc-apply.path ] && mv eFa/efa-dcc-apply.path $RPM_BUILD_ROOT%{_unitdir}/efa-dcc-apply.path
 [ -f eFa/efa-dcc-apply.service ] && mv eFa/efa-dcc-apply.service $RPM_BUILD_ROOT%{_unitdir}/efa-dcc-apply.service
+[ -f eFa/efa-threatintel-apply.path ] && mv eFa/efa-threatintel-apply.path $RPM_BUILD_ROOT%{_unitdir}/efa-threatintel-apply.path
+[ -f eFa/efa-threatintel-apply.service ] && mv eFa/efa-threatintel-apply.service $RPM_BUILD_ROOT%{_unitdir}/efa-threatintel-apply.service
+[ -f eFa/efa-threatintel-sync.timer ] && mv eFa/efa-threatintel-sync.timer $RPM_BUILD_ROOT%{_unitdir}/efa-threatintel-sync.timer
+[ -f eFa/efa-threatintel-sync.service ] && mv eFa/efa-threatintel-sync.service $RPM_BUILD_ROOT%{_unitdir}/efa-threatintel-sync.service
 mkdir -p $RPM_BUILD_ROOT%{_sysconfdir}/eFa
 [ -f eFa/firewall.conf.default ] && mv eFa/firewall.conf.default $RPM_BUILD_ROOT%{_sysconfdir}/eFa/firewall.conf.default
+[ -f eFa/threatintel-feed.pub ] && mv eFa/threatintel-feed.pub $RPM_BUILD_ROOT%{_sysconfdir}/eFa/threatintel-feed.pub
+mkdir -p $RPM_BUILD_ROOT%{_sysconfdir}/mail/spamassassin
+[ -f eFa/EfaCommunityIntel.pm ] && mv eFa/EfaCommunityIntel.pm $RPM_BUILD_ROOT%{_sysconfdir}/mail/spamassassin/EfaCommunityIntel.pm
+mkdir -p $RPM_BUILD_ROOT%{_localstatedir}/lib/efa-threatintel
 
 # Move modules into position
 mkdir -p $RPM_BUILD_ROOT%{_localstatedir}/eFa/lib/selinux
@@ -541,10 +550,15 @@ if [ "$1" = "1" ]; then
         if [ -x %{_sbindir}/eFa-DCC ]; then
             %{_sbindir}/eFa-DCC --init-defaults >/dev/null 2>&1 || true
         fi
+        if [ -x %{_sbindir}/eFa-ThreatIntel ]; then
+            %{_sbindir}/eFa-ThreatIntel --init-defaults >/dev/null 2>&1 || true
+        fi
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl enable --now efa-dnsbl-apply.path >/dev/null 2>&1 || true
         systemctl enable --now efa-sasl-apply.path >/dev/null 2>&1 || true
         systemctl enable --now efa-dcc-apply.path >/dev/null 2>&1 || true
+        systemctl enable --now efa-threatintel-apply.path >/dev/null 2>&1 || true
+        systemctl enable --now efa-threatintel-sync.timer >/dev/null 2>&1 || true
 
         echo "Build completed!"
     fi
@@ -599,13 +613,21 @@ rm -rf $RPM_BUILD_ROOT
 %attr(0755, root, root) %{_sbindir}/eFa-DNSBL
 %attr(0755, root, root) %{_sbindir}/eFa-SASL
 %attr(0755, root, root) %{_sbindir}/eFa-DCC
+%attr(0755, root, root) %{_sbindir}/eFa-ThreatIntel
 %attr(0644, root, root) %{_unitdir}/efa-dnsbl-apply.path
 %attr(0644, root, root) %{_unitdir}/efa-dnsbl-apply.service
 %attr(0644, root, root) %{_unitdir}/efa-sasl-apply.path
 %attr(0644, root, root) %{_unitdir}/efa-sasl-apply.service
 %attr(0644, root, root) %{_unitdir}/efa-dcc-apply.path
 %attr(0644, root, root) %{_unitdir}/efa-dcc-apply.service
+%attr(0644, root, root) %{_unitdir}/efa-threatintel-apply.path
+%attr(0644, root, root) %{_unitdir}/efa-threatintel-apply.service
+%attr(0644, root, root) %{_unitdir}/efa-threatintel-sync.timer
+%attr(0644, root, root) %{_unitdir}/efa-threatintel-sync.service
 %config(noreplace) %attr(0640, root, root) %{_sysconfdir}/eFa/firewall.conf.default
+%attr(0644, root, root) %{_sysconfdir}/eFa/threatintel-feed.pub
+%attr(0644, root, root) %{_sysconfdir}/mail/spamassassin/EfaCommunityIntel.pm
+%dir %attr(0755, root, root) %{_localstatedir}/lib/efa-threatintel
 %attr(0755, root, root) %{_sbindir}/eFa-Monitor-cron
 %config(noreplace) %{_sysconfdir}/sysconfig/eFa-Monitor
 %attr(0755, root, root) %{_sbindir}/eFa-Backup

@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync EFA-NG Community Threat Intelligence feed and anonymized telemetry
+After=network-online.target mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/eFa-ThreatIntel --sync
+StandardOutput=journal
+StandardError=journal

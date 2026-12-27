@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply pending EFA-NG Community Threat Intelligence configuration changes
+After=network-online.target mariadb.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/eFa-ThreatIntel --process-pending
+StandardOutput=journal
+StandardError=journal

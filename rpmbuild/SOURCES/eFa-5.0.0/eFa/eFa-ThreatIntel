@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+# -----------------------------------------------------------------------------#
+# eFa-ThreatIntel — EFA-NG Community Threat Intelligence & Reputation Agent
+# -----------------------------------------------------------------------------#
+# Copyright (C) 2026 EFA-NG Project (https://efa-ng.space.ua)
+# License: GNU GPL v3+
+#
+# Strict Zero-PII Telemetry + Ed25519-Verified Local SQLite Feed for SpamAssassin
+# -----------------------------------------------------------------------------#
+
+import argparse
+import base64
+import datetime
+import gzip
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+CONFIG_PATH = "/etc/eFa/threatintel.conf"
+PUBKEY_PATH = "/etc/eFa/threatintel-feed.pub"
+DATA_DIR = "/var/lib/efa-threatintel"
+SQLITE_PATH = "/var/lib/efa-threatintel/intel.sqlite"
+PENDING_PATH = "/var/lib/httpd/efa-threatintel.pending.json"
+STATUS_PATH = "/var/lib/httpd/efa-threatintel.status.json"
+SA_CONF_PATH = "/etc/mail/spamassassin/97_efa_community_intel.cf"
+SA_PLUGIN_PATH = "/etc/mail/spamassassin/EfaCommunityIntel.pm"
+MW_CONFIG_PATH = "/etc/eFa/MailWatch-Config"
+DCC_WHITECLNT_PATH = "/var/dcc/whiteclnt"
+EFA_VERSION_PATH = "/etc/eFa-Version"
+
+DEFAULT_API_URL = "https://efa-ng.space.ua/api/v1/threat"
+EMBEDDED_PUBKEY_B64 = "B06PbcuQ5tf/b+PJHWSwwJK5qft8Imbuuf+wCSaGN00="
+
+VALID_MODES = ("bidirectional", "consume_only", "share_only", "disabled")
+STANDARD_TAG_PREFIXES = (
+    "DCC_", "DIGEST_MULTIPLE", "BAYES_95", "BAYES_99", "RCVD_IN_", "URIBL_",
+    "DBL_", "SPF_FAIL", "SPF_SOFTFAIL", "DKIM_INVALID", "DMARC_REJECT",
+    "DMARC_QUAR", "EFA_RBL_", "RAZOR2_", "PYZOR_"
+)
+
+DEFAULT_CONFIG = {
+    "mode": "bidirectional",  # Transparent opt-out default; admin can disable anytime
+    "share_metrics": True,
+    "api_url": DEFAULT_API_URL,
+    "min_spam_score": 8.0,
+    "tier_scores": {
+        "med": 1.0,
+        "high": 2.2,
+        "crit": 3.5,
+    },
+    "node_id": "",
+    "node_secret": "",
+    "feed_etag": "",
+    "feed_generated_at": "",
+    "feed_signature_ok": False,
+    "last_sync_at": "",
+    "last_report_ts": "",
+    "last_metrics_date": "",
+    "total_reports_sent": 0,
+    "last_error": "",
+}
+
+
+def utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_efa_version() -> str:
+    try:
+        with open(EFA_VERSION_PATH, "r", encoding="utf-8") as fh:
+            return fh.readline().strip().replace("eFa-", "") or "6.0.13"
+    except OSError:
+        return "6.0.13"
+
+
+def read_os_version() -> str:
+    try:
+        with open("/etc/os-release", "r", encoding="utf-8") as fh:
+            txt = fh.read()
+        m_id = re.search(r'^ID="?([^"\n]+)"?', txt, re.M)
+        m_v = re.search(r'^VERSION_ID="?([^"\n]+)"?', txt, re.M)
+        os_id = m_id.group(1) if m_id else "el"
+        os_v = (m_v.group(1).split(".")[0]) if m_v else "10"
+        return f"{os_id}{os_v}"[:32]
+    except OSError:
+        return "el10"
+
+
+def load_config() -> dict:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if os.path.isfile(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    if k == "tier_scores" and isinstance(v, dict):
+                        cfg["tier_scores"].update(v)
+                    else:
+                        cfg[k] = v
+        except Exception:
+            pass
+    if cfg.get("mode") not in VALID_MODES:
+        cfg["mode"] = "bidirectional"
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def read_pubkey_bytes() -> bytes:
+    b64 = EMBEDDED_PUBKEY_B64
+    if os.path.isfile(PUBKEY_PATH):
+        try:
+            with open(PUBKEY_PATH, "r", encoding="utf-8") as fh:
+                line = fh.readline().strip()
+                if line:
+                    b64 = line
+        except OSError:
+            pass
+    return base64.b64decode(b64)
+
+
+def verify_ed25519(payload_bytes: bytes, sig_b64: str) -> bool:
+    try:
+        pub_raw = read_pubkey_bytes()
+        sig_raw = base64.b64decode(sig_b64.strip())
+        if len(pub_raw) != 32 or len(sig_raw) != 64:
+            return False
+    except Exception:
+        return False
+
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        Ed25519PublicKey.from_public_bytes(pub_raw).verify(sig_raw, payload_bytes)
+        return True
+    except ImportError:
+        return False
+    except Exception:
+        return False
+
+
+def is_public_routable_ip(ip_str: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.strip())
+    except ValueError:
+        return False
+    if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified:
+        return False
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        if ip_obj in ipaddress.IPv4Network("100.64.0.0/10"):
+            return False
+    return True
+
+
+def read_mw_db_password() -> str:
+    try:
+        with open(MW_CONFIG_PATH, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MAILWATCHSQLPWD:"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def query_mailwatch_sql(sql: str) -> list:
+    pw = read_mw_db_password()
+    env = os.environ.copy()
+    cmd = ["mysql", "--batch", "--skip-column-names", "--default-character-set=utf8mb4", "mailscanner"]
+    if pw:
+        cmd.insert(1, "-umailwatch")
+        env["MYSQL_PWD"] = pw
+    else:
+        cmd.insert(1, "-uroot")
+    try:
+        proc = subprocess.run(cmd, input=sql, text=True, capture_output=True, timeout=20, env=env)
+        if proc.returncode != 0:
+            return []
+        rows = []
+        for line in proc.stdout.splitlines():
+            rows.append(line.split("\t"))
+        return rows
+    except Exception:
+        return []
+
+
+def load_local_allowlist_ips() -> set:
+    allowed = set()
+    rows = query_mailwatch_sql("SELECT DISTINCT from_address FROM whitelist WHERE from_address REGEXP '^[0-9a-fA-F.:]+$';")
+    for r in rows:
+        if r and r[0]:
+            allowed.add(r[0].strip().rstrip("."))
+    if os.path.isfile(DCC_WHITECLNT_PATH):
+        try:
+            with open(DCC_WHITECLNT_PATH, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    m = re.match(r"^\s*ok\s+ip\s+([0-9a-fA-F.:/]+)", line, re.I)
+                    if m:
+                        allowed.add(m.group(1).strip())
+        except OSError:
+            pass
+    return allowed
+
+
+def ip_is_locally_allowlisted(ip_str: str, allowed_set: set) -> bool:
+    if ip_str in allowed_set:
+        return True
+    if "." in ip_str:
+        parts = ip_str.split(".")
+        if len(parts) == 4:
+            if ".".join(parts[:3]) in allowed_set or ".".join(parts[:2]) in allowed_set or parts[0] in allowed_set:
+                return True
+    for entry in allowed_set:
+        if "/" in entry:
+            try:
+                if ipaddress.ip_address(ip_str) in ipaddress.ip_network(entry, strict=False):
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def extract_standard_tags(spamreport: str) -> list:
+    if not spamreport:
+        return []
+    found = set()
+    for token in re.findall(r"\b([A-Z][A-Z0-9_]{2,40})\b", spamreport):
+        if token.startswith(STANDARD_TAG_PREFIXES):
+            found.add(token)
+            if len(found) >= 10:
+                break
+    return sorted(found)
+
+
+def build_zero_pii_report_payload(cfg: dict, lookback_hours: int = 24) -> tuple:
+    """
+    Extract strictly Zero-PII IP indicators from local maillog.
+    Never reads or exports recipients, sender emails, subjects, headers, or local domains.
+    Returns (payload_dict, newest_ts_str).
+    """
+    min_score = float(cfg.get("min_spam_score", 8.0))
+    since_ts = cfg.get("last_report_ts", "").strip()
+    if since_ts and re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$", since_ts):
+        time_cond = f"timestamp > '{since_ts}' AND timestamp >= DATE_SUB(NOW(), INTERVAL {int(lookback_hours)} HOUR)"
+    else:
+        time_cond = f"timestamp >= DATE_SUB(NOW(), INTERVAL {int(lookback_hours)} HOUR)"
+
+    sql = f"""
+    SELECT
+        clientip,
+        SUM(CASE WHEN (sascore >= {min_score:.2f} OR salearn = 2) AND released = 0 AND isfp = 0 THEN 1 ELSE 0 END) AS spam_hits,
+        SUM(CASE WHEN virusinfected = 1 THEN 1 ELSE 0 END) AS virus_hits,
+        SUM(CASE WHEN (released = 1 OR isfp = 1 OR salearn = 1) THEN 1 ELSE 0 END) AS fp_hits,
+        MAX(COALESCE(sascore, 0)) AS max_score,
+        SUBSTRING(GROUP_CONCAT(DISTINCT LEFT(COALESCE(spamreport, ''), 300) SEPARATOR ' '), 1, 1500) AS sample_rules,
+        MAX(timestamp) AS newest_ts
+    FROM maillog
+    WHERE {time_cond}
+      AND clientip IS NOT NULL
+      AND clientip <> ''
+      AND (sascore >= {min_score:.2f} OR virusinfected = 1 OR salearn IN (1, 2) OR released = 1 OR isfp = 1)
+    GROUP BY clientip
+    ORDER BY spam_hits DESC, virus_hits DESC
+    LIMIT 300;
+    """
+
+    rows = query_mailwatch_sql(sql)
+    allowed_ips = load_local_allowlist_ips()
+    indicators = []
+    newest_ts = since_ts
+
+    for r in rows:
+        if len(r) < 7:
+            continue
+        ip = r[0].strip()
+        spam_hits = int(r[1] or 0)
+        virus_hits = int(r[2] or 0)
+        fp_hits = int(r[3] or 0)
+        try:
+            max_score = round(float(r[4] or 0.0), 2)
+        except ValueError:
+            max_score = 0.0
+        sample_rules = r[5] or ""
+        row_ts = r[6].strip() if len(r) > 6 else ""
+        if row_ts and row_ts != "NULL" and (not newest_ts or row_ts > newest_ts):
+            newest_ts = row_ts
+
+        if not is_public_routable_ip(ip):
+            continue
+        if (spam_hits > 0 or virus_hits > 0) and fp_hits == 0 and ip_is_locally_allowlisted(ip, allowed_ips):
+            continue
+        if spam_hits == 0 and virus_hits == 0 and fp_hits == 0:
+            continue
+
+        indicators.append({
+            "ip": ip,
+            "spam_hits": spam_hits,
+            "virus_hits": virus_hits,
+            "fp_hits": fp_hits,
+            "max_score": max_score,
+            "tags": extract_standard_tags(sample_rules),
+        })
+        if len(indicators) >= 250:
+            break
+
+    payload = {
+        "schema": 1,
+        "efa_version": read_efa_version(),
+        "os_version": read_os_version(),
+        "window_since": since_ts or f"last_{lookback_hours}h",
+        "indicators": indicators,
+    }
+    return payload, newest_ts
+
+
+def build_daily_rule_metrics_payload() -> dict:
+    """
+    Extract anonymized daily rule/RBL/DCC hit counts (pure integers, zero PII).
+    """
+    yesterday = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    tracked_rules = [
+        ("DCC_CHECK", "dcc"),
+        ("DIGEST_MULTIPLE", "dcc"),
+        ("DCC_REPUT_99_100", "dcc"),
+        ("PYZOR_CHECK", "dcc"),
+        ("RAZOR2_CHECK", "dcc"),
+        ("BAYES_99", "sa"),
+        ("BAYES_999", "sa"),
+        ("BAYES_00", "sa"),
+        ("RCVD_IN_SBL", "rbl"),
+        ("RCVD_IN_XBL", "rbl"),
+        ("RCVD_IN_PBL", "rbl"),
+        ("RCVD_IN_BL_SPAMCOP_NET", "rbl"),
+        ("RCVD_IN_PSBL", "rbl"),
+        ("URIBL_BLACK", "rbl"),
+        ("URIBL_DBL_SPAM", "rbl"),
+        ("EFA_COMM_MED", "rbl"),
+        ("EFA_COMM_HIGH", "rbl"),
+        ("EFA_COMM_CRIT", "rbl"),
+    ]
+    selects = []
+    for idx, (rule, _) in enumerate(tracked_rules):
+        m = f"(spamreport LIKE '%{rule} %' OR spamreport LIKE '%{rule},%')"
+        selects.append(f"SUM(CASE WHEN {m} THEN 1 ELSE 0 END)")
+        selects.append(f"SUM(CASE WHEN (isspam > 0 OR ishighspam > 0) AND {m} THEN 1 ELSE 0 END)")
+        selects.append(f"SUM(CASE WHEN NOT (isspam > 0 OR ishighspam > 0) AND {m} THEN 1 ELSE 0 END)")
+        selects.append(f"SUM(CASE WHEN released = 1 AND {m} THEN 1 ELSE 0 END)")
+
+    sql = f"SELECT {', '.join(selects)} FROM maillog WHERE date = '{yesterday}';"
+    rows = query_mailwatch_sql(sql)
+    rules_out = []
+    if rows and len(rows[0]) == len(tracked_rules) * 4:
+        vals = rows[0]
+        for idx, (rule, cat) in enumerate(tracked_rules):
+            base = idx * 4
+            tot = int(vals[base] or 0) if vals[base] != "NULL" else 0
+            if tot <= 0:
+                continue
+            rules_out.append({
+                "rule": rule,
+                "category": cat,
+                "total_hits": tot,
+                "spam_hits": int(vals[base + 1] or 0) if vals[base + 1] != "NULL" else 0,
+                "ham_hits": int(vals[base + 2] or 0) if vals[base + 2] != "NULL" else 0,
+                "decisive_hits": 0,
+                "fp_hits": int(vals[base + 3] or 0) if vals[base + 3] != "NULL" else 0,
+            })
+
+    return {
+        "metric_date": yesterday,
+        "rules": rules_out,
+    }
+
+
+def http_json_post(url: str, body_dict: dict, node_id: str = "", node_secret: str = "") -> tuple:
+    raw_body = json.dumps(body_dict, separators=(",", ":")).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": f"EFA-NG-ThreatIntel/{read_efa_version()}",
+    }
+    if node_id and node_secret:
+        ts = str(int(time.time()))
+        sig = hmac.new(node_secret.encode("utf-8"), (ts + ".").encode("utf-8") + raw_body, hashlib.sha256).hexdigest()
+        headers["X-EFA-Node-ID"] = node_id
+        headers["X-EFA-Timestamp"] = ts
+        headers["X-EFA-Signature"] = sig
+
+    req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = json.loads(e.read().decode("utf-8"))
+        except Exception:
+            err_body = {"ok": False, "error": str(e)}
+        return e.code, err_body
+    except Exception as e:
+        return 0, {"ok": False, "error": str(e)}
+
+
+def ensure_registered(cfg: dict) -> bool:
+    if cfg.get("node_id") and cfg.get("node_secret"):
+        return True
+    url = cfg["api_url"].rstrip("/") + "/register"
+    code, res = http_json_post(url, {
+        "efa_version": read_efa_version(),
+        "os_version": read_os_version(),
+    })
+    if code == 200 and res.get("ok") and res.get("node_id") and res.get("node_secret"):
+        cfg["node_id"] = res["node_id"]
+        cfg["node_secret"] = res["node_secret"]
+        save_config(cfg)
+        return True
+    cfg["last_error"] = f"Registration failed ({code}): {res.get('error', 'unknown')}"
+    return False
+
+
+def fetch_and_apply_feed(cfg: dict) -> dict:
+    url = cfg["api_url"].rstrip("/") + "/feed"
+    headers = {
+        "Accept-Encoding": "gzip",
+        "User-Agent": f"EFA-NG-ThreatIntel/{read_efa_version()}",
+    }
+    if cfg.get("feed_etag") and os.path.isfile(SQLITE_PATH):
+        headers["If-None-Match"] = cfg["feed_etag"]
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw = resp.read()
+            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                json_bytes = gzip.decompress(raw)
+            else:
+                json_bytes = raw
+            sig_b64 = resp.headers.get("X-EFA-Signature", "")
+            etag = resp.headers.get("ETag", "")
+
+            if not sig_b64 or not verify_ed25519(json_bytes, sig_b64):
+                cfg["feed_signature_ok"] = False
+                cfg["last_error"] = "Feed Ed25519 signature verification FAILED — rejected untrusted feed."
+                return {"updated": False, "verified": False}
+
+            feed = json.loads(json_bytes.decode("utf-8"))
+            entries = feed.get("entries", [])
+            rebuild_local_sqlite(entries)
+            cfg["feed_etag"] = etag
+            cfg["feed_generated_at"] = feed.get("generated_at", utc_now_iso())
+            cfg["feed_signature_ok"] = True
+            cfg["last_error"] = ""
+            return {"updated": True, "verified": True, "count": len(entries)}
+    except urllib.error.HTTPError as e:
+        if e.code == 304:
+            cfg["feed_signature_ok"] = True
+            cfg["last_error"] = ""
+            return {"updated": False, "not_modified": True, "verified": True}
+        cfg["last_error"] = f"Feed fetch HTTP {e.code}: {e.reason}"
+        return {"updated": False, "verified": False}
+    except Exception as e:
+        cfg["last_error"] = f"Feed fetch error: {e}"
+        return {"updated": False, "verified": False}
+
+
+def rebuild_local_sqlite(entries: list) -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    os.chmod(DATA_DIR, 0o755)
+    tmp_db = SQLITE_PATH + ".tmp"
+    if os.path.exists(tmp_db):
+        os.unlink(tmp_db)
+
+    conn = sqlite3.connect(tmp_db)
+    try:
+        cur = conn.cursor()
+        cur.execute("PRAGMA journal_mode=OFF;")
+        cur.execute("PRAGMA synchronous=OFF;")
+        cur.execute("""
+            CREATE TABLE reputation (
+                ip TEXT PRIMARY KEY,
+                tier INTEGER NOT NULL,
+                confidence REAL NOT NULL,
+                nodes INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            ) WITHOUT ROWID;
+        """)
+        rows = []
+        for item in entries:
+            if isinstance(item, dict) and item.get("ip"):
+                rows.append((
+                    str(item["ip"]),
+                    int(item.get("t", 1)),
+                    float(item.get("c", 0.0)),
+                    int(item.get("n", 1)),
+                    int(item.get("exp", 0)),
+                ))
+        if rows:
+            cur.executemany("INSERT OR REPLACE INTO reputation (ip, tier, confidence, nodes, expires_at) VALUES (?, ?, ?, ?, ?)", rows)
+        conn.commit()
+    finally:
+        conn.close()
+
+    os.chmod(tmp_db, 0o644)
+    os.replace(tmp_db, SQLITE_PATH)
+
+
+def write_sa_config(cfg: dict) -> tuple:
+    mode = cfg.get("mode", "bidirectional")
+    consuming = mode in ("bidirectional", "consume_only")
+
+    if not consuming:
+        if os.path.isfile(SA_CONF_PATH):
+            os.unlink(SA_CONF_PATH)
+        return True, "SA community rules disabled"
+
+    if not os.path.isfile(SA_PLUGIN_PATH):
+        return False, f"Plugin missing: {SA_PLUGIN_PATH}"
+
+    scores = cfg.get("tier_scores", {})
+    s_med = max(0.0, min(10.0, float(scores.get("med", 1.0))))
+    s_high = max(0.0, min(10.0, float(scores.get("high", 2.2))))
+    s_crit = max(0.0, min(10.0, float(scores.get("crit", 3.5))))
+
+    content = f"""# Managed by eFa-ThreatIntel — EFA-NG Community Threat Intelligence
+# Ed25519-verified local reputation database: {SQLITE_PATH}
+
+loadplugin Mail::SpamAssassin::Plugin::EfaCommunityIntel {SA_PLUGIN_PATH}
+
+ifplugin Mail::SpamAssassin::Plugin::EfaCommunityIntel
+  header   EFA_COMM_MED   eval:check_efa_community_tier(1)
+  describe EFA_COMM_MED   Sender IP listed in EFA-NG Community Threat Intel (Tier 1 - Medium Confidence)
+  score    EFA_COMM_MED   {s_med:.2f}
+
+  header   EFA_COMM_HIGH  eval:check_efa_community_tier(2)
+  describe EFA_COMM_HIGH  Sender IP listed in EFA-NG Community Threat Intel (Tier 2 - High Confidence)
+  score    EFA_COMM_HIGH  {s_high:.2f}
+
+  header   EFA_COMM_CRIT  eval:check_efa_community_tier(3)
+  describe EFA_COMM_CRIT  Sender IP listed in EFA-NG Community Threat Intel (Tier 3 - Critical Wave)
+  score    EFA_COMM_CRIT  {s_crit:.2f}
+endif
+"""
+    backup = None
+    if os.path.isfile(SA_CONF_PATH):
+        with open(SA_CONF_PATH, "r", encoding="utf-8") as fh:
+            backup = fh.read()
+
+    tmp = SA_CONF_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, SA_CONF_PATH)
+
+    # Validate with spamassassin --lint
+    proc = subprocess.run(["/usr/bin/spamassassin", "--lint"], capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        if backup is not None:
+            with open(SA_CONF_PATH, "w", encoding="utf-8") as fh:
+                fh.write(backup)
+        else:
+            os.unlink(SA_CONF_PATH)
+        return False, f"spamassassin --lint failed: {(proc.stderr or proc.stdout).strip()[:300]}"
+
+    return True, "SA community rules active and lint-clean"
+
+
+def get_local_sqlite_stats() -> dict:
+    out = {"total": 0, "tier1": 0, "tier2": 0, "tier3": 0, "db_exists": False}
+    if not os.path.isfile(SQLITE_PATH):
+        return out
+    out["db_exists"] = True
+    try:
+        conn = sqlite3.connect(f"file:{SQLITE_PATH}?mode=ro", uri=True)
+        cur = conn.cursor()
+        now = int(time.time())
+        for tier, cnt in cur.execute("SELECT tier, COUNT(*) FROM reputation WHERE expires_at > ? GROUP BY tier", (now,)):
+            if tier == 1:
+                out["tier1"] = cnt
+            elif tier == 2:
+                out["tier2"] = cnt
+            elif tier == 3:
+                out["tier3"] = cnt
+        out["total"] = out["tier1"] + out["tier2"] + out["tier3"]
+        conn.close()
+    except Exception:
+        pass
+    return out
+
+
+def lookup_ip_local(ip_str: str) -> dict:
+    ip_str = ip_str.strip()
+    if not os.path.isfile(SQLITE_PATH):
+        return {"ip": ip_str, "found": False, "note": "Local reputation database not synced yet"}
+    try:
+        conn = sqlite3.connect(f"file:{SQLITE_PATH}?mode=ro", uri=True)
+        cur = conn.cursor()
+        now = int(time.time())
+        row = cur.execute(
+            "SELECT tier, confidence, nodes, expires_at FROM reputation WHERE ip = ? AND expires_at > ? LIMIT 1",
+            (ip_str, now),
+        ).fetchone()
+        conn.close()
+        if row:
+            tier_names = {1: "Tier 1 (Medium)", 2: "Tier 2 (High)", 3: "Tier 3 (Critical)"}
+            return {
+                "ip": ip_str,
+                "found": True,
+                "tier": int(row[0]),
+                "tier_label": tier_names.get(int(row[0]), f"Tier {row[0]}"),
+                "confidence": float(row[1]),
+                "nodes": int(row[2]),
+                "expires_at": datetime.datetime.fromtimestamp(int(row[3]), tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            }
+        return {"ip": ip_str, "found": False}
+    except Exception as e:
+        return {"ip": ip_str, "found": False, "error": str(e)}
+
+
+def get_local_maillog_hits() -> dict:
+    sql = """
+    SELECT
+      SUM(CASE WHEN date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY) AND spamreport LIKE '%EFA_COMM_%' THEN 1 ELSE 0 END),
+      SUM(CASE WHEN date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY) AND spamreport LIKE '%EFA_COMM_%' THEN 1 ELSE 0 END),
+      SUM(CASE WHEN date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY) AND spamreport LIKE '%EFA_COMM_MED%' THEN 1 ELSE 0 END),
+      SUM(CASE WHEN date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY) AND spamreport LIKE '%EFA_COMM_HIGH%' THEN 1 ELSE 0 END),
+      SUM(CASE WHEN date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY) AND spamreport LIKE '%EFA_COMM_CRIT%' THEN 1 ELSE 0 END)
+    FROM maillog
+    WHERE date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY);
+    """
+    rows = query_mailwatch_sql(sql)
+    if rows and len(rows[0]) >= 5:
+        v = [int(x) if x and x != "NULL" else 0 for x in rows[0][:5]]
+        return {"hits_7d": v[0], "hits_30d": v[1], "med_30d": v[2], "high_30d": v[3], "crit_30d": v[4]}
+    return {"hits_7d": 0, "hits_30d": 0, "med_30d": 0, "high_30d": 0, "crit_30d": 0}
+
+
+def fetch_hub_stats(cfg: dict) -> dict:
+    url = cfg["api_url"].rstrip("/") + "/stats"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"EFA-NG-ThreatIntel/{read_efa_version()}"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return {}
+
+
+def write_status_json(cfg: dict, extra: dict = None) -> dict:
+    # NEVER expose node_secret in status.json
+    status = {
+        "updated_at": utc_now_iso(),
+        "mode": cfg.get("mode", "bidirectional"),
+        "share_metrics": bool(cfg.get("share_metrics", True)),
+        "api_url": cfg.get("api_url", DEFAULT_API_URL),
+        "min_spam_score": float(cfg.get("min_spam_score", 8.0)),
+        "tier_scores": cfg.get("tier_scores", DEFAULT_CONFIG["tier_scores"]),
+        "registered": bool(cfg.get("node_id") and cfg.get("node_secret")),
+        "node_id": cfg.get("node_id", ""),
+        "sa_conf_active": os.path.isfile(SA_CONF_PATH),
+        "feed_generated_at": cfg.get("feed_generated_at", ""),
+        "feed_signature_ok": bool(cfg.get("feed_signature_ok", False)),
+        "last_sync_at": cfg.get("last_sync_at", ""),
+        "total_reports_sent": int(cfg.get("total_reports_sent", 0)),
+        "last_error": cfg.get("last_error", ""),
+        "local_feed": get_local_sqlite_stats(),
+        "local_hits": get_local_maillog_hits(),
+        "hub_stats": fetch_hub_stats(cfg) if cfg.get("mode") != "disabled" else {},
+    }
+    if extra:
+        status.update(extra)
+
+    os.makedirs(os.path.dirname(STATUS_PATH), exist_ok=True)
+    tmp = STATUS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(status, fh, indent=2)
+        fh.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATUS_PATH)
+    return status
+
+
+def do_sync(cfg: dict) -> dict:
+    mode = cfg.get("mode", "bidirectional")
+    result = {"mode": mode, "reported": 0, "metrics_sent": 0, "feed": {}}
+
+    if mode == "disabled":
+        write_sa_config(cfg)
+        cfg["last_error"] = ""
+        save_config(cfg)
+        write_status_json(cfg, {"last_action": "sync_skipped_disabled", "last_ok": True})
+        return result
+
+    sharing = mode in ("bidirectional", "share_only")
+    consuming = mode in ("bidirectional", "consume_only")
+
+    if sharing:
+        if ensure_registered(cfg):
+            payload, newest_ts = build_zero_pii_report_payload(cfg)
+            if payload["indicators"]:
+                code, res = http_json_post(
+                    cfg["api_url"].rstrip("/") + "/report",
+                    payload,
+                    cfg["node_id"],
+                    cfg["node_secret"],
+                )
+                if code == 200 and res.get("ok"):
+                    acc = int(res.get("accepted", 0))
+                    cfg["total_reports_sent"] = int(cfg.get("total_reports_sent", 0)) + acc
+                    if newest_ts:
+                        cfg["last_report_ts"] = newest_ts
+                    result["reported"] = acc
+                else:
+                    cfg["last_error"] = f"Report upload failed ({code}): {res.get('error', 'unknown')}"
+
+            # Once per day, upload anonymized rule effectiveness metrics if opted in
+            today_str = datetime.date.today().strftime("%Y-%m-%d")
+            if cfg.get("share_metrics", True) and cfg.get("last_metrics_date") != today_str:
+                m_payload = build_daily_rule_metrics_payload()
+                if m_payload["rules"]:
+                    m_code, m_res = http_json_post(
+                        cfg["api_url"].rstrip("/") + "/metrics",
+                        m_payload,
+                        cfg["node_id"],
+                        cfg["node_secret"],
+                    )
+                    if m_code == 200 and m_res.get("ok"):
+                        cfg["last_metrics_date"] = today_str
+                        result["metrics_sent"] = int(m_res.get("saved", 0))
+
+    if consuming:
+        result["feed"] = fetch_and_apply_feed(cfg)
+        ok_sa, sa_msg = write_sa_config(cfg)
+        if not ok_sa:
+            cfg["last_error"] = sa_msg
+    else:
+        write_sa_config(cfg)
+
+    cfg["last_sync_at"] = utc_now_iso()
+    save_config(cfg)
+    write_status_json(cfg, {"last_action": "sync", "last_ok": cfg.get("last_error", "") == ""})
+    return result
+
+
+def process_pending() -> None:
+    if not os.path.isfile(PENDING_PATH):
+        return
+    try:
+        with open(PENDING_PATH, "r", encoding="utf-8") as fh:
+            req = json.load(fh)
+    except Exception as e:
+        try:
+            os.unlink(PENDING_PATH)
+        except OSError:
+            pass
+        cfg = load_config()
+        write_status_json(cfg, {"last_ok": False, "last_message": f"Invalid pending JSON: {e}"})
+        return
+
+    # Always remove pending file immediately
+    try:
+        os.unlink(PENDING_PATH)
+    except OSError:
+        pass
+
+    cfg = load_config()
+    action = str(req.get("action", ""))
+    payload = req.get("payload", {}) if isinstance(req.get("payload"), dict) else {}
+    req_id = str(req.get("request_id", ""))
+    extra = {"last_request_id": req_id, "last_action": action, "last_ok": True, "last_message": ""}
+
+    if action == "update_settings":
+        new_mode = str(payload.get("mode", cfg["mode"]))
+        if new_mode in VALID_MODES:
+            cfg["mode"] = new_mode
+        if "share_metrics" in payload:
+            cfg["share_metrics"] = bool(payload["share_metrics"])
+        if "min_spam_score" in payload:
+            try:
+                cfg["min_spam_score"] = max(4.0, min(30.0, float(payload["min_spam_score"])))
+            except (TypeError, ValueError):
+                pass
+        if isinstance(payload.get("tier_scores"), dict):
+            for k in ("med", "high", "crit"):
+                if k in payload["tier_scores"]:
+                    try:
+                        cfg["tier_scores"][k] = round(max(0.0, min(10.0, float(payload["tier_scores"][k]))), 2)
+                    except (TypeError, ValueError):
+                        pass
+
+        ok_sa, sa_msg = write_sa_config(cfg)
+        cfg["last_error"] = "" if ok_sa else sa_msg
+        save_config(cfg)
+        extra["last_ok"] = ok_sa
+        extra["last_message"] = "Settings saved & applied (" + sa_msg + ")" if ok_sa else sa_msg
+        if ok_sa and cfg["mode"] in ("bidirectional", "consume_only") and not os.path.isfile(SQLITE_PATH):
+            fetch_and_apply_feed(cfg)
+            save_config(cfg)
+        write_status_json(cfg, extra)
+
+    elif action == "sync_now":
+        res = do_sync(cfg)
+        extra["last_ok"] = (cfg.get("last_error", "") == "")
+        extra["last_message"] = (
+            f"Sync completed: reported {res['reported']} IP(s), feed entries: {get_local_sqlite_stats()['total']}"
+            if extra["last_ok"] else cfg.get("last_error", "Sync failed")
+        )
+        write_status_json(cfg, extra)
+
+    elif action == "preview_payload":
+        p_dict, _ = build_zero_pii_report_payload(cfg)
+        extra["preview_payload"] = p_dict
+        extra["last_message"] = f"Preview generated ({len(p_dict['indicators'])} anonymized IP indicator(s), zero PII)."
+        write_status_json(cfg, extra)
+
+    elif action == "lookup_ip":
+        ip_q = str(payload.get("ip", "")).strip()
+        extra["lookup_result"] = lookup_ip_local(ip_q)
+        extra["last_message"] = f"Lookup completed for {ip_q}"
+        write_status_json(cfg, extra)
+
+    elif action == "reset_node":
+        cfg["node_id"] = ""
+        cfg["node_secret"] = ""
+        cfg["last_report_ts"] = ""
+        cfg["feed_etag"] = ""
+        save_config(cfg)
+        extra["last_message"] = "Anonymous node identity reset. A new UUIDv4 will be issued on next sync."
+        write_status_json(cfg, extra)
+
+    else:
+        extra["last_ok"] = False
+        extra["last_message"] = f"Unknown action: {action}"
+        write_status_json(cfg, extra)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="EFA-NG Community Threat Intelligence Agent")
+    ap.add_argument("--init-defaults", action="store_true", help="Initialize config, dirs, and status JSON")
+    ap.add_argument("--sync", action="store_true", help="Upload anonymized indicators and fetch Ed25519-signed feed")
+    ap.add_argument("--process-pending", action="store_true", help="Process pending JSON request from MailWatch-NG")
+    ap.add_argument("--status", action="store_true", help="Print human-readable status")
+    ap.add_argument("--set-mode", choices=VALID_MODES, help="Set operating mode (bidirectional|consume_only|share_only|disabled)")
+    ap.add_argument("--preview-payload", action="store_true", help="Print Zero-PII payload preview JSON")
+    ap.add_argument("--test-lookup", metavar="IP", help="Look up IP in local reputation SQLite DB")
+    ap.add_argument("--reset-node", action="store_true", help="Rotate anonymous UUIDv4 node identity")
+    args = ap.parse_args()
+
+    if args.init_defaults:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        os.chmod(DATA_DIR, 0o755)
+        cfg = load_config()
+        save_config(cfg)
+        if not os.path.isfile(SQLITE_PATH):
+            rebuild_local_sqlite([])
+        write_sa_config(cfg)
+        write_status_json(cfg, {"last_action": "init_defaults", "last_ok": True})
+        return 0
+
+    if args.process_pending:
+        process_pending()
+        return 0
+
+    if args.set_mode:
+        cfg = load_config()
+        cfg["mode"] = args.set_mode
+        ok_sa, sa_msg = write_sa_config(cfg)
+        save_config(cfg)
+        write_status_json(cfg, {"last_action": "set_mode", "last_ok": ok_sa, "last_message": sa_msg})
+        print(f"Mode set to: {args.set_mode} ({sa_msg})")
+        return 0 if ok_sa else 1
+
+    if args.reset_node:
+        cfg = load_config()
+        cfg["node_id"] = ""
+        cfg["node_secret"] = ""
+        cfg["last_report_ts"] = ""
+        save_config(cfg)
+        write_status_json(cfg, {"last_action": "reset_node", "last_ok": True})
+        print("Node identity reset.")
+        return 0
+
+    if args.preview_payload:
+        cfg = load_config()
+        p, _ = build_zero_pii_report_payload(cfg)
+        print(json.dumps(p, indent=2))
+        return 0
+
+    if args.test_lookup:
+        print(json.dumps(lookup_ip_local(args.test_lookup), indent=2))
+        return 0
+
+    if args.sync:
+        cfg = load_config()
+        res = do_sync(cfg)
+        print(json.dumps(res, indent=2))
+        return 0 if not cfg.get("last_error") else 1
+
+    # Default: --status
+    cfg = load_config()
+    st = write_status_json(cfg)
+    print(f"Mode            : {st['mode']}")
+    print(f"Node ID         : {st['node_id'] or '(unregistered)'}")
+    print(f"SA Plugin Conf  : {'active' if st['sa_conf_active'] else 'disabled'}")
+    print(f"Feed Verified   : {'Ed25519 OK' if st['feed_signature_ok'] else 'not synced'}")
+    lf = st["local_feed"]
+    print(f"Local Feed IPs  : {lf['total']} (T1={lf['tier1']}, T2={lf['tier2']}, T3={lf['tier3']})")
+    lh = st["local_hits"]
+    print(f"Local Hits (30d): {lh['hits_30d']} (7d: {lh['hits_7d']})")
+    print(f"Last Sync       : {st['last_sync_at'] or 'never'}")
+    if st["last_error"]:
+        print(f"Last Error      : {st['last_error']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

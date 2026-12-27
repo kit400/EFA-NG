@@ -1,0 +1,53 @@
+# +---------------------------------------------------+
+# Configure EFA-NG Community Threat Intelligence
+# +---------------------------------------------------+
+function func_ask-threatintel() {
+  local timenu=1
+  while [ "$timenu" = "1" ]; do
+    func_echo-header
+    echo -e "${bold}Community Threat Intelligence (Shared Reputation Network)${clean}"
+    echo -e "Zero-PII anonymized spam IP signals & Ed25519-verified SpamAssassin scoring."
+    echo ""
+    if [ -x /usr/sbin/eFa-ThreatIntel ]; then
+      /usr/sbin/eFa-ThreatIntel --status
+    else
+      echo -e "${yellow}/usr/sbin/eFa-ThreatIntel is not installed.${clean}"
+    fi
+    echo ""
+    echo -e "1) Set Mode: Bidirectional (Share & Protect - Default)"
+    echo -e "2) Set Mode: Consume Only (Protect without sharing)"
+    echo -e "3) Set Mode: Share Only (Contribute without scoring)"
+    echo -e "4) Disable Community Threat Intelligence (Opt-Out)"
+    echo -e "5) Sync Now (Upload indicators & refresh Ed25519 feed)"
+    echo -e "6) Preview Next Zero-PII Telemetry Payload"
+    echo -e "7) Test Local IP Lookup"
+    echo -e "8) Reset Anonymous Node ID (Rotate UUIDv4)"
+    echo ""
+    echo -e "e) Return to Spam Settings"
+    echo ""
+    echo -e -n "${green}[eFa-NG]${clean} : "
+    local choice
+    read choice || return
+    case "$choice" in
+      1) /usr/sbin/eFa-ThreatIntel --set-mode bidirectional; pause ;;
+      2) /usr/sbin/eFa-ThreatIntel --set-mode consume_only; pause ;;
+      3) /usr/sbin/eFa-ThreatIntel --set-mode share_only; pause ;;
+      4) /usr/sbin/eFa-ThreatIntel --set-mode disabled; pause ;;
+      5) echo ""; /usr/sbin/eFa-ThreatIntel --sync; pause ;;
+      6) echo ""; /usr/sbin/eFa-ThreatIntel --preview-payload | head -n 45; pause ;;
+      7)
+        echo -n "Enter IPv4/IPv6 address to check: "
+        local testip
+        read testip
+        if [ -n "$testip" ]; then
+          /usr/sbin/eFa-ThreatIntel --test-lookup "$testip"
+        fi
+        pause
+        ;;
+      8) /usr/sbin/eFa-ThreatIntel --reset-node; pause ;;
+      e|E) timenu=0 ;;
+      *) echo -e "Error \"$choice\" is not an option..."; pause ;;
+    esac
+  done
+}
+# +---------------------------------------------------+

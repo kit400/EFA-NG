@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic sync for EFA-NG Community Threat Intelligence (15m)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=15min
+RandomizedDelaySec=180
+Persistent=true
+
+[Install]
+WantedBy=timers.target
