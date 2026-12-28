@@ -17,7 +17,7 @@
 # along with this SPEC. If not, see <http://www.gnu.org/licenses/>.
 #-----------------------------------------------------------------------------#
 
-%define releasenum 1
+%define releasenum 2
 
 Name:      eFa
 Summary:   eFa Maintenance rpm
@@ -552,6 +552,11 @@ if [ "$1" = "1" ]; then
         fi
         if [ -x %{_sbindir}/eFa-ThreatIntel ]; then
             %{_sbindir}/eFa-ThreatIntel --init-defaults >/dev/null 2>&1 || true
+        fi
+        if command -v semanage >/dev/null 2>&1 && [ -d %{_localstatedir}/lib/efa-threatintel ]; then
+            semanage fcontext -a -t usr_t '%{_localstatedir}/lib/efa-threatintel(/.*)?' >/dev/null 2>&1 || \
+                semanage fcontext -m -t usr_t '%{_localstatedir}/lib/efa-threatintel(/.*)?' >/dev/null 2>&1 || true
+            restorecon -RF %{_localstatedir}/lib/efa-threatintel >/dev/null 2>&1 || true
         fi
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl enable --now efa-dnsbl-apply.path >/dev/null 2>&1 || true

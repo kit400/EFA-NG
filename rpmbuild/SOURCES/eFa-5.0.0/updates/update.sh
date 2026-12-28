@@ -199,6 +199,11 @@ fi
 if [[ -x /usr/sbin/eFa-ThreatIntel ]]; then
     /usr/sbin/eFa-ThreatIntel --init-defaults >/dev/null 2>&1 || true
 fi
+if command -v semanage >/dev/null 2>&1 && [[ -d /var/lib/efa-threatintel ]]; then
+    semanage fcontext -a -t usr_t '/var/lib/efa-threatintel(/.*)?' >/dev/null 2>&1 || \
+        semanage fcontext -m -t usr_t '/var/lib/efa-threatintel(/.*)?' >/dev/null 2>&1 || true
+    restorecon -RF /var/lib/efa-threatintel >/dev/null 2>&1 || true
+fi
 if [[ -f /usr/lib/systemd/system/efa-threatintel-apply.path ]]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable --now efa-threatintel-apply.path >/dev/null 2>&1 || true
