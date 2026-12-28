@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply MailWatch-NG Admin Alerts configuration or test request
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/eFa-Alerts --process-pending
+StandardOutput=journal
+StandardError=journal

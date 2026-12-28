@@ -1,0 +1,10 @@
+[Unit]
+Description=EFA-NG Admin Alerting & Health Monitor Check
+After=network-online.target mariadb.service postfix.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/eFa-Alerts --check
+Nice=10
+StandardOutput=journal
+StandardError=journal

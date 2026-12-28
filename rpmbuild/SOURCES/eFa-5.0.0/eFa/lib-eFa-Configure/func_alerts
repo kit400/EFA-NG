@@ -1,0 +1,46 @@
+# +---------------------------------------------------+
+# Configure EFA-NG Admin Alerting & Health Monitor
+# +---------------------------------------------------+
+function func_alerts() {
+  local amenu=1
+  while [ "$amenu" = "1" ]; do
+    func_echo-header
+    echo -e "${bold}Admin Alerts & Health Monitor (Telegram / Webhook / Email)${clean}$(efa_new_badge '6.2.0')"
+    echo -e "Monitors services, Postfix queue, TLS certs, spam storms, disk, and EFA-NG updates."
+    echo ""
+    if [ -x /usr/sbin/eFa-Alerts ]; then
+      /usr/sbin/eFa-Alerts --status
+    else
+      echo -e "${yellow}/usr/sbin/eFa-Alerts is not installed.${clean}"
+    fi
+    echo ""
+    echo -e "1) Enable Admin Alerting"
+    echo -e "2) Disable Admin Alerting"
+    echo -e "3) Run Health Check Now (and dispatch any alerts)"
+    echo -e "4) Send Test Alert (Telegram)"
+    echo -e "5) Send Test Alert (Webhook)"
+    echo -e "6) Send Test Alert (Email)"
+    echo -e "7) Send Test Alert (All Enabled Channels)"
+    echo -e ""
+    echo -e "${dim}Tip: Configure Telegram Bot Token, Webhook URL, Email & thresholds in MailWatch-NG:${clean}"
+    echo -e "${dim}     Tools & Links -> Admin Alerts & Health Monitor (alerts.php)${clean}"
+    echo ""
+    echo -e "e) Return to Main Menu"
+    echo ""
+    echo -e -n "${green}[eFa-NG]${clean} : "
+    local choice
+    read choice || return
+    case "$choice" in
+      1) /usr/sbin/eFa-Alerts --enable; pause ;;
+      2) /usr/sbin/eFa-Alerts --disable; pause ;;
+      3) echo ""; /usr/sbin/eFa-Alerts --check --force-update-check; pause ;;
+      4) echo ""; /usr/sbin/eFa-Alerts --test telegram; pause ;;
+      5) echo ""; /usr/sbin/eFa-Alerts --test webhook; pause ;;
+      6) echo ""; /usr/sbin/eFa-Alerts --test email; pause ;;
+      7) echo ""; /usr/sbin/eFa-Alerts --test all; pause ;;
+      e|E) amenu=0 ;;
+      *) echo -e "Error \"$choice\" is not an option..."; pause ;;
+    esac
+  done
+}
+# +---------------------------------------------------+

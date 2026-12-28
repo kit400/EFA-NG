@@ -1,0 +1,1526 @@
+#!/usr/bin/env python3
+# -----------------------------------------------------------------------------#
+# eFa-Alerts — EFA-NG Admin Alerting & Health Monitor Agent
+# -----------------------------------------------------------------------------#
+# Copyright (C) 2026 EFA-NG Project (https://efa-ng.space.ua)
+# License: GNU GPL v3+
+#
+# Monitors Postfix mail queue, critical services (mailscanner, clamd, unbound,
+# dccifd, etc.), TLS certificate expiration, spam/virus storms, disk usage,
+# and new EFA-NG releases. Delivers alerts via Telegram Bot, Webhook
+# (Generic/Slack/Discord/Teams), and Email with deduplication & recovery.
+# -----------------------------------------------------------------------------#
+
+import argparse
+import copy
+import datetime
+import email.utils
+import fcntl
+import glob
+import hashlib
+import hmac
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+CONFIG_PATH = "/etc/eFa/alerts.conf"
+DATA_DIR = "/var/lib/efa-alerts"
+STATE_PATH = "/var/lib/efa-alerts/state.json"
+HISTORY_PATH = "/var/lib/efa-alerts/history.json"
+PENDING_PATH = "/var/lib/httpd/efa-alerts.pending.json"
+STATUS_PATH = "/var/lib/httpd/efa-alerts.status.json"
+LOCK_PATH = "/run/efa-alerts.lock"
+MW_CONFIG_PATH = "/etc/eFa/MailWatch-Config"
+DCC_CONFIG_PATH = "/etc/eFa/dcc.conf"
+DCC_SA_CONF_PATH = "/etc/mail/spamassassin/96_efa_dcc.cf"
+DCC_SOCKET_PATH = "/var/dcc/dccifd"
+EFA_VERSION_PATH = "/etc/eFa-Version"
+VERSION_CHECK_URL = "https://efa-ng.space.ua/version.json"
+
+ALL_KNOWN_SERVICES = [
+    "postfix",
+    "mailscanner",
+    "msmilter",
+    "clamd@scan",
+    "mariadb",
+    "httpd",
+    "php-fpm",
+    "unbound",
+    "opendkim",
+    "opendmarc",
+    "dovecot",
+]
+
+VALID_WEBHOOK_PRESETS = ("generic", "slack", "discord", "teams")
+
+DEFAULT_CONFIG = {
+    "enabled": True,
+    "hostname_label": "",
+    "cooldown_minutes": 60,
+    "critical_cooldown_minutes": 15,
+    "send_recovery": True,
+    "channels": {
+        "telegram": {
+            "enabled": False,
+            "bot_token": "",
+            "chat_id": "",
+            "thread_id": "",
+        },
+        "webhook": {
+            "enabled": False,
+            "url": "",
+            "preset": "generic",
+            "secret": "",
+            "auth_header": "",
+        },
+        "email": {
+            "enabled": False,
+            "to": "",
+            "from": "",
+        },
+    },
+    "checks": {
+        "services": {
+            "enabled": True,
+            "units": list(ALL_KNOWN_SERVICES),
+            "check_dccifd": True,
+        },
+        "mailq": {
+            "enabled": True,
+            "warn_count": 50,
+            "crit_count": 200,
+            "deferred_age_warn_min": 120,
+        },
+        "tls": {
+            "enabled": True,
+            "warn_days": 14,
+            "crit_days": 5,
+        },
+        "spam_storm": {
+            "enabled": True,
+            "window_minutes": 60,
+            "min_spam_count": 50,
+            "spam_rate_pct": 70.0,
+            "spike_multiplier": 3.0,
+            "virus_count_crit": 5,
+        },
+        "disk": {
+            "enabled": True,
+            "warn_pct": 85,
+            "crit_pct": 95,
+        },
+        "updates": {
+            "enabled": True,
+            "check_interval_hours": 6,
+        },
+    },
+}
+
+
+def utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def deep_merge(base: dict, override: dict) -> dict:
+    res = copy.deepcopy(base)
+    if not isinstance(override, dict):
+        return res
+    for k, v in override.items():
+        if k in res and isinstance(res[k], dict) and isinstance(v, dict):
+            res[k] = deep_merge(res[k], v)
+        else:
+            res[k] = v
+    return res
+
+
+def atomic_write_json(path: str, data, mode: int = 0o644) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def load_config() -> dict:
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    if os.path.isfile(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                cfg = deep_merge(cfg, loaded)
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    atomic_write_json(CONFIG_PATH, cfg, mode=0o600)
+
+
+def load_state() -> dict:
+    if os.path.isfile(STATE_PATH):
+        try:
+            with open(STATE_PATH, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    return {"alerts": {}, "version_cache": {}, "last_check_at": "", "last_health": {}}
+
+
+def save_state(state: dict) -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    atomic_write_json(STATE_PATH, state, mode=0o600)
+
+
+def load_history() -> list:
+    if os.path.isfile(HISTORY_PATH):
+        try:
+            with open(HISTORY_PATH, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            if isinstance(d, list):
+                return d
+        except Exception:
+            pass
+    return []
+
+
+def save_history(history: list) -> None:
+    os.makedirs(DATA_DIR, exist_ok=True)
+    atomic_write_json(HISTORY_PATH, history[:100], mode=0o600)
+
+
+def append_history(entry: dict) -> None:
+    hist = load_history()
+    hist.insert(0, entry)
+    save_history(hist[:100])
+
+
+def mask_secret(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "*" * len(s)
+    return s[:4] + "..." + s[-4:]
+
+
+def get_hostname(cfg: dict) -> str:
+    custom = (cfg.get("hostname_label") or "").strip()
+    if custom:
+        return custom
+    try:
+        return socket.getfqdn() or socket.gethostname()
+    except Exception:
+        return "efa-ng"
+
+
+def read_efa_version() -> str:
+    try:
+        with open(EFA_VERSION_PATH, "r", encoding="utf-8") as fh:
+            first = fh.readline().strip()
+        m = re.search(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)", first)
+        return m.group(1) if m else first
+    except OSError:
+        return "unknown"
+
+
+def parse_ver_tuple(v: str) -> tuple:
+    nums = [int(x) for x in re.findall(r"\d+", str(v or ""))]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums[:4])
+
+
+def read_mw_db_password() -> str:
+    try:
+        with open(MW_CONFIG_PATH, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MAILWATCHSQLPWD:"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def query_mailwatch_sql(sql: str) -> list:
+    pw = read_mw_db_password()
+    env = os.environ.copy()
+    if pw:
+        cmd = ["mysql", "--no-defaults", "-umailwatch", "--batch", "--skip-column-names", "--default-character-set=utf8mb4", "mailscanner"]
+        env["MYSQL_PWD"] = pw
+    else:
+        cmd = ["mysql", "-uroot", "--batch", "--skip-column-names", "--default-character-set=utf8mb4", "mailscanner"]
+    try:
+        proc = subprocess.run(cmd, input=sql, text=True, capture_output=True, timeout=15, env=env)
+        if proc.returncode != 0:
+            return []
+        return [line.split("\t") for line in proc.stdout.splitlines() if line.strip() != ""]
+    except Exception:
+        return []
+
+
+# -----------------------------------------------------------------------------#
+# Health Checks
+# -----------------------------------------------------------------------------#
+
+def check_services(cfg: dict) -> dict:
+    scfg = cfg["checks"]["services"]
+    units = scfg.get("units") or list(ALL_KNOWN_SERVICES)
+    details = []
+    down_units = []
+
+    for unit in units:
+        if not re.match(r"^[a-zA-Z0-9@_.\-]+$", str(unit)):
+            continue
+        p_en = subprocess.run(["systemctl", "is-enabled", unit], text=True, capture_output=True, timeout=5)
+        enabled_state = (p_en.stdout or p_en.stderr or "").strip().splitlines()
+        en_str = enabled_state[0].strip() if enabled_state else "unknown"
+
+        p_act = subprocess.run(["systemctl", "is-active", unit], text=True, capture_output=True, timeout=5)
+        act_str = (p_act.stdout or "").strip() or "inactive"
+
+        # Monitor only enabled/static/indirect services; ignore disabled/not-found to prevent false alarms
+        monitored = en_str in ("enabled", "static", "enabled-runtime")
+        ok = (act_str == "active") or (not monitored)
+        if monitored and act_str != "active":
+            down_units.append(unit)
+        details.append({
+            "name": unit,
+            "active": act_str,
+            "enabled": en_str,
+            "monitored": monitored,
+            "ok": ok,
+        })
+
+    # Optional dccifd daemon check (only when DCC is configured/enabled)
+    if scfg.get("check_dccifd", True):
+        dcc_enabled = False
+        if os.path.isfile(DCC_CONFIG_PATH):
+            try:
+                with open(DCC_CONFIG_PATH, "r", encoding="utf-8") as fh:
+                    dc = json.load(fh)
+                dcc_enabled = bool(dc.get("enabled", False))
+            except Exception:
+                pass
+        elif os.path.isfile(DCC_SA_CONF_PATH):
+            dcc_enabled = True
+
+        p_dcc = subprocess.run(["pgrep", "-x", "dccifd"], text=True, capture_output=True, timeout=5)
+        dcc_running = (p_dcc.returncode == 0) and os.path.exists(DCC_SOCKET_PATH)
+        ok = dcc_running or (not dcc_enabled)
+        if dcc_enabled and not dcc_running:
+            down_units.append("dccifd")
+        details.append({
+            "name": "dccifd",
+            "active": "active" if dcc_running else "inactive",
+            "enabled": "enabled" if dcc_enabled else "disabled",
+            "monitored": dcc_enabled,
+            "ok": ok,
+        })
+
+    return {
+        "enabled": bool(scfg.get("enabled", True)),
+        "total_monitored": sum(1 for d in details if d["monitored"]),
+        "down_count": len(down_units),
+        "down_units": down_units,
+        "services": details,
+        "status": "critical" if down_units else "ok",
+    }
+
+
+def check_mailq(cfg: dict) -> dict:
+    qcfg = cfg["checks"]["mailq"]
+    warn_cnt = max(1, int(qcfg.get("warn_count", 50)))
+    crit_cnt = max(warn_cnt + 1, int(qcfg.get("crit_count", 200)))
+    age_warn_min = max(10, int(qcfg.get("deferred_age_warn_min", 120)))
+
+    total = 0
+    by_queue = {"active": 0, "deferred": 0, "hold": 0, "incoming": 0, "other": 0}
+    oldest_deferred_ts = None
+    now_ts = time.time()
+
+    try:
+        proc = subprocess.run(["/usr/sbin/postqueue", "-j"], text=True, capture_output=True, timeout=15)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except Exception:
+                    continue
+                total += 1
+                qn = str(item.get("queue_name") or "other").lower()
+                if qn in by_queue:
+                    by_queue[qn] += 1
+                else:
+                    by_queue["other"] += 1
+                if qn == "deferred":
+                    ats = item.get("arrival_time")
+                    if isinstance(ats, (int, float)) and ats > 0:
+                        if oldest_deferred_ts is None or ats < oldest_deferred_ts:
+                            oldest_deferred_ts = ats
+    except Exception:
+        pass
+
+    oldest_def_min = int((now_ts - oldest_deferred_ts) / 60) if oldest_deferred_ts else 0
+    status = "ok"
+    reason = f"Queue normal ({total} messages)"
+    if total >= crit_cnt:
+        status = "critical"
+        reason = f"Postfix queue critical: {total} messages (threshold >= {crit_cnt}, deferred={by_queue['deferred']}, active={by_queue['active']})"
+    elif total >= warn_cnt:
+        status = "warning"
+        reason = f"Postfix queue elevated: {total} messages (threshold >= {warn_cnt}, deferred={by_queue['deferred']}, active={by_queue['active']})"
+    elif by_queue["deferred"] >= max(5, warn_cnt // 4) and oldest_def_min >= age_warn_min:
+        status = "warning"
+        reason = f"Postfix deferred backlog: {by_queue['deferred']} deferred messages (oldest {oldest_def_min} min >= {age_warn_min} min)"
+
+    return {
+        "enabled": bool(qcfg.get("enabled", True)),
+        "total": total,
+        "active": by_queue["active"],
+        "deferred": by_queue["deferred"],
+        "hold": by_queue["hold"],
+        "incoming": by_queue["incoming"],
+        "oldest_deferred_min": oldest_def_min,
+        "warn_count": warn_cnt,
+        "crit_count": crit_cnt,
+        "status": status,
+        "message": reason,
+    }
+
+
+def discover_tls_certs() -> list:
+    paths = []
+    seen = set()
+
+    def add_path(label: str, path: str):
+        p = (path or "").strip().strip('"').strip("'")
+        if not p or not os.path.isfile(p):
+            return
+        real = os.path.realpath(p)
+        if real in seen:
+            return
+        seen.add(real)
+        paths.append((label, p))
+
+    # 1. Postfix TLS cert
+    try:
+        for param in ("smtpd_tls_cert_file", "smtpd_tls_chain_files"):
+            proc = subprocess.run(["/usr/sbin/postconf", "-h", param], text=True, capture_output=True, timeout=5)
+            if proc.returncode == 0:
+                for token in re.split(r"[\s,]+", proc.stdout.strip()):
+                    if token and os.path.isfile(token):
+                        add_path("Postfix SMTP TLS", token)
+    except Exception:
+        pass
+
+    # 2. Apache HTTPS SSLCertificateFile
+    for conf in sorted(glob.glob("/etc/httpd/conf.d/*.conf")):
+        try:
+            with open(conf, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    m = re.match(r"^SSLCertificateFile\s+(\S+)", s, re.I)
+                    if m:
+                        add_path("Apache HTTPS TLS", m.group(1))
+        except OSError:
+            pass
+
+    # 3. Let's Encrypt live fullchain certificates
+    for le in sorted(glob.glob("/etc/letsencrypt/live/*/fullchain.pem")):
+        domain = os.path.basename(os.path.dirname(le))
+        add_path(f"Let's Encrypt ({domain})", le)
+
+    return paths
+
+
+def parse_cert_expiry(path: str) -> dict:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    # Prefer cryptography.x509 (fast, native on EL10)
+    try:
+        from cryptography import x509
+        with open(path, "rb") as fh:
+            data = fh.read()
+        cert = x509.load_pem_x509_certificate(data)
+        not_after = getattr(cert, "not_valid_after_utc", None)
+        if not_after is None:
+            not_after = cert.not_valid_after.replace(tzinfo=datetime.timezone.utc)
+        cn = ""
+        try:
+            attrs = cert.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
+            if attrs:
+                cn = str(attrs[0].value)
+        except Exception:
+            pass
+        issuer = ""
+        try:
+            iattrs = cert.issuer.get_attributes_for_oid(x509.oid.NameOID.ORGANIZATION_NAME)
+            if iattrs:
+                issuer = str(iattrs[0].value)
+        except Exception:
+            pass
+        days_left = int((not_after - now).total_seconds() // 86400)
+        return {
+            "ok": True,
+            "not_after": not_after.strftime("%Y-%m-%d %H:%M UTC"),
+            "days_left": days_left,
+            "subject_cn": cn,
+            "issuer": issuer,
+        }
+    except Exception:
+        pass
+
+    # Fallback: openssl x509
+    try:
+        proc = subprocess.run(["openssl", "x509", "-in", path, "-noout", "-enddate", "-subject"], text=True, capture_output=True, timeout=5)
+        if proc.returncode == 0:
+            end_m = re.search(r"notAfter=(.+)", proc.stdout)
+            if end_m:
+                dt = datetime.datetime.strptime(end_m.group(1).strip(), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+                days_left = int((dt - now).total_seconds() // 86400)
+                return {
+                    "ok": True,
+                    "not_after": dt.strftime("%Y-%m-%d %H:%M UTC"),
+                    "days_left": days_left,
+                    "subject_cn": "",
+                    "issuer": "",
+                }
+    except Exception:
+        pass
+
+    return {"ok": False, "not_after": "unknown", "days_left": None, "subject_cn": "", "issuer": ""}
+
+
+def check_tls_certs(cfg: dict) -> dict:
+    tcfg = cfg["checks"]["tls"]
+    warn_days = max(1, int(tcfg.get("warn_days", 14)))
+    crit_days = max(0, min(warn_days - 1, int(tcfg.get("crit_days", 5))))
+
+    certs_out = []
+    worst = "ok"
+    min_days = None
+
+    for label, path in discover_tls_certs():
+        info = parse_cert_expiry(path)
+        dl = info.get("days_left")
+        st = "ok"
+        if dl is None:
+            st = "warning"
+        elif dl <= crit_days:
+            st = "critical"
+        elif dl <= warn_days:
+            st = "warning"
+
+        if dl is not None and (min_days is None or dl < min_days):
+            min_days = dl
+        if st == "critical":
+            worst = "critical"
+        elif st == "warning" and worst != "critical":
+            worst = "warning"
+
+        certs_out.append({
+            "label": label,
+            "path": path,
+            "subject_cn": info.get("subject_cn", ""),
+            "issuer": info.get("issuer", ""),
+            "not_after": info.get("not_after", "unknown"),
+            "days_left": dl,
+            "status": st,
+        })
+
+    return {
+        "enabled": bool(tcfg.get("enabled", True)),
+        "warn_days": warn_days,
+        "crit_days": crit_days,
+        "min_days_left": min_days,
+        "certs": certs_out,
+        "status": worst,
+    }
+
+
+def check_spam_storm(cfg: dict) -> dict:
+    scfg = cfg["checks"]["spam_storm"]
+    win_min = max(10, min(360, int(scfg.get("window_minutes", 60))))
+    min_spam = max(5, int(scfg.get("min_spam_count", 50)))
+    rate_pct_thr = float(scfg.get("spam_rate_pct", 70.0))
+    spike_mult = max(1.5, float(scfg.get("spike_multiplier", 3.0)))
+    virus_crit = max(1, int(scfg.get("virus_count_crit", 5)))
+
+    sql = f"""
+    SELECT
+      SUM(CASE WHEN timestamp >= DATE_SUB(NOW(), INTERVAL {win_min} MINUTE) THEN 1 ELSE 0 END) AS win_total,
+      SUM(CASE WHEN timestamp >= DATE_SUB(NOW(), INTERVAL {win_min} MINUTE) AND (isspam > 0 OR ishighspam > 0) THEN 1 ELSE 0 END) AS win_spam,
+      SUM(CASE WHEN timestamp >= DATE_SUB(NOW(), INTERVAL {win_min} MINUTE) AND virusinfected > 0 THEN 1 ELSE 0 END) AS win_virus,
+      SUM(CASE WHEN timestamp >= DATE_SUB(NOW(), INTERVAL 7 DAY) AND timestamp < DATE_SUB(NOW(), INTERVAL {win_min} MINUTE) AND (isspam > 0 OR ishighspam > 0) THEN 1 ELSE 0 END) AS base_spam_7d
+    FROM maillog
+    WHERE timestamp >= DATE_SUB(NOW(), INTERVAL 7 DAY);
+    """
+    rows = query_mailwatch_sql(sql)
+    win_total = win_spam = win_virus = base_spam_7d = 0
+    if rows and len(rows[0]) >= 4:
+        def to_int(x):
+            return int(x) if x and x != "NULL" else 0
+        win_total = to_int(rows[0][0])
+        win_spam = to_int(rows[0][1])
+        win_virus = to_int(rows[0][2])
+        base_spam_7d = to_int(rows[0][3])
+
+    windows_in_7d = max(1.0, (7.0 * 24.0 * 60.0 - win_min) / win_min)
+    baseline_avg = round(base_spam_7d / windows_in_7d, 1)
+    spam_rate = round((win_spam / win_total) * 100.0, 1) if win_total > 0 else 0.0
+
+    spam_status = "ok"
+    spam_msg = f"Traffic normal ({win_spam}/{win_total} spam in {win_min}m, {spam_rate}%)"
+    is_rate_storm = (win_spam >= min_spam and spam_rate >= rate_pct_thr)
+    is_spike_storm = (win_spam >= min_spam and baseline_avg >= 2.0 and win_spam >= (baseline_avg * spike_mult))
+    if is_rate_storm or is_spike_storm:
+        spam_status = "critical" if win_spam >= (min_spam * 2) else "warning"
+        spam_msg = f"Spam storm detected: {win_spam} spam / {win_total} total ({spam_rate}%) in last {win_min}m (7d avg: {baseline_avg}/window)"
+
+    virus_status = "ok"
+    virus_msg = f"Viruses normal ({win_virus} in {win_min}m)"
+    if win_virus >= virus_crit:
+        virus_status = "critical"
+        virus_msg = f"Virus outbreak detected: {win_virus} infected messages in last {win_min}m (threshold >= {virus_crit})"
+
+    overall = "critical" if ("critical" in (spam_status, virus_status)) else ("warning" if ("warning" in (spam_status, virus_status)) else "ok")
+    return {
+        "enabled": bool(scfg.get("enabled", True)),
+        "window_minutes": win_min,
+        "total_messages": win_total,
+        "spam_count": win_spam,
+        "virus_count": win_virus,
+        "spam_rate_pct": spam_rate,
+        "baseline_avg": baseline_avg,
+        "spam_status": spam_status,
+        "spam_message": spam_msg,
+        "virus_status": virus_status,
+        "virus_message": virus_msg,
+        "status": overall,
+    }
+
+
+def check_disk(cfg: dict) -> dict:
+    dcfg = cfg["checks"]["disk"]
+    warn_pct = max(50, min(98, int(dcfg.get("warn_pct", 85))))
+    crit_pct = max(warn_pct + 1, min(99, int(dcfg.get("crit_pct", 95))))
+
+    mounts = []
+    seen_devs = set()
+    worst = "ok"
+    max_pct = 0.0
+
+    for path in ("/", "/var", "/var/spool", "/var/lib/mysql", "/tmp"):
+        if not os.path.exists(path):
+            continue
+        try:
+            st = os.stat(path)
+            if st.st_dev in seen_devs:
+                continue
+            seen_devs.add(st.st_dev)
+            vfs = os.statvfs(path)
+            total_b = vfs.f_blocks * vfs.f_frsize
+            avail_b = vfs.f_bavail * vfs.f_frsize
+            used_b = total_b - (vfs.f_bfree * vfs.f_frsize)
+            pct = round((used_b / (used_b + avail_b)) * 100.0, 1) if (used_b + avail_b) > 0 else 0.0
+            status = "critical" if pct >= crit_pct else ("warning" if pct >= warn_pct else "ok")
+            if status == "critical":
+                worst = "critical"
+            elif status == "warning" and worst != "critical":
+                worst = "warning"
+            if pct > max_pct:
+                max_pct = pct
+            mounts.append({
+                "path": path,
+                "used_pct": pct,
+                "free_gb": round(avail_b / (1024 ** 3), 2),
+                "total_gb": round(total_b / (1024 ** 3), 2),
+                "status": status,
+            })
+        except OSError:
+            continue
+
+    return {
+        "enabled": bool(dcfg.get("enabled", True)),
+        "warn_pct": warn_pct,
+        "crit_pct": crit_pct,
+        "max_used_pct": max_pct,
+        "mounts": mounts,
+        "status": worst,
+    }
+
+
+def check_updates(cfg: dict, state: dict, force: bool = False) -> dict:
+    ucfg = cfg["checks"]["updates"]
+    interval_h = max(1, min(168, int(ucfg.get("check_interval_hours", 6))))
+    local_ver = read_efa_version()
+
+    cache = state.get("version_cache") if isinstance(state.get("version_cache"), dict) else {}
+    last_ts = float(cache.get("checked_ts", 0))
+    now_ts = time.time()
+
+    if force or (now_ts - last_ts) >= (interval_h * 3600) or not cache.get("remote_version"):
+        try:
+            req = urllib.request.Request(VERSION_CHECK_URL, headers={"User-Agent": f"EFA-NG-Alerts/{local_ver}"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if isinstance(data, dict) and data.get("version"):
+                cache = {
+                    "checked_ts": now_ts,
+                    "checked_at": utc_now_iso(),
+                    "remote_version": str(data.get("version", "")).strip(),
+                    "release_date": str(data.get("release_date", "")).strip(),
+                    "title": str(data.get("title", "")).strip(),
+                    "short_description": str(data.get("short_description", "")).strip()[:400],
+                    "changelog_url": str(data.get("changelog_url", "https://efa-ng.space.ua/docs/08-changelog")).strip(),
+                }
+                state["version_cache"] = cache
+        except Exception:
+            pass
+
+    remote_ver = str(cache.get("remote_version", "")).strip()
+    update_available = False
+    if remote_ver and local_ver != "unknown":
+        update_available = parse_ver_tuple(remote_ver) > parse_ver_tuple(local_ver)
+
+    return {
+        "enabled": bool(ucfg.get("enabled", True)),
+        "local_version": local_ver,
+        "remote_version": remote_ver or local_ver,
+        "release_date": cache.get("release_date", ""),
+        "short_description": cache.get("short_description", ""),
+        "changelog_url": cache.get("changelog_url", "https://efa-ng.space.ua/docs/08-changelog"),
+        "checked_at": cache.get("checked_at", ""),
+        "update_available": update_available,
+        "status": "info" if update_available else "ok",
+    }
+
+
+# -----------------------------------------------------------------------------#
+# Delivery Channels (Telegram, Webhook, Email)
+# -----------------------------------------------------------------------------#
+
+def severity_badge(sev: str) -> tuple:
+    s = (sev or "info").lower()
+    if s == "critical":
+        return ("🚨", "CRITICAL", 0xDC2626)
+    if s == "warning":
+        return ("⚠️", "WARNING", 0xF59E0B)
+    if s == "resolved":
+        return ("✅", "RESOLVED", 0x10B981)
+    if s == "update":
+        return ("🚀", "UPDATE", 0x2563EB)
+    return ("ℹ️", "INFO", 0x3B82F6)
+
+
+def html_escape(s: str) -> str:
+    return (
+        str(s or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def send_telegram(cfg: dict, alert: dict) -> tuple:
+    tg = cfg["channels"]["telegram"]
+    token = (tg.get("bot_token") or "").strip()
+    chat_id = (tg.get("chat_id") or "").strip()
+    thread_id = str(tg.get("thread_id") or "").strip()
+    if not token or not chat_id:
+        return False, "Telegram bot_token or chat_id is missing"
+
+    icon, label, _ = severity_badge(alert["severity"])
+    host = html_escape(alert["hostname"])
+    title = html_escape(alert["title"])
+    msg = html_escape(alert["message"])
+    cat = html_escape(alert["category"])
+    ts = html_escape(alert["timestamp"])
+
+    text = (
+        f"{icon} <b>[EFA-NG {label}] {title}</b>\n"
+        f"🖥 <b>Host:</b> <code>{host}</code>\n"
+        f"📂 <b>Check:</b> <code>{cat}</code>\n"
+        f"📝 {msg}\n"
+        f"🕒 <i>{ts}</i>"
+    )
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if thread_id.isdigit() and int(thread_id) > 0:
+        payload["message_thread_id"] = int(thread_id)
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            res = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        if res.get("ok"):
+            return True, "Sent"
+        return False, str(res.get("description", "Telegram API error"))
+    except urllib.error.HTTPError as e:
+        try:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            j = json.loads(err_body)
+            return False, f"HTTP {e.code}: {j.get('description', err_body[:150])}"
+        except Exception:
+            return False, f"HTTP {e.code}"
+    except Exception as e:
+        return False, str(e)[:200]
+
+
+def send_webhook(cfg: dict, alert: dict) -> tuple:
+    wh = cfg["channels"]["webhook"]
+    url = (wh.get("url") or "").strip()
+    if not re.match(r"^https?://", url, re.I):
+        return False, "Webhook URL must start with http:// or https://"
+
+    preset = (wh.get("preset") or "generic").lower()
+    if preset not in VALID_WEBHOOK_PRESETS:
+        preset = "generic"
+
+    icon, label, color_int = severity_badge(alert["severity"])
+    summary_line = f"{icon} [EFA-NG {label}] {alert['title']} ({alert['hostname']}): {alert['message']}"
+
+    if preset == "slack":
+        payload = {
+            "text": summary_line,
+            "blocks": [
+                {"type": "header", "text": {"type": "plain_text", "text": f"{icon} EFA-NG {label}: {alert['title']}"[:150]}},
+                {"type": "section", "fields": [
+                    {"type": "mrkdwn", "text": f"*Host:*\n`{alert['hostname']}`"},
+                    {"type": "mrkdwn", "text": f"*Check:*\n`{alert['category']}`"},
+                ]},
+                {"type": "section", "text": {"type": "mrkdwn", "text": alert["message"]}},
+            ],
+        }
+    elif preset == "discord":
+        payload = {
+            "content": f"{icon} **[EFA-NG {label}]** `{alert['hostname']}`",
+            "embeds": [{
+                "title": alert["title"],
+                "description": alert["message"],
+                "color": color_int,
+                "fields": [
+                    {"name": "Host", "value": alert["hostname"], "inline": True},
+                    {"name": "Category", "value": alert["category"], "inline": True},
+                ],
+                "timestamp": alert["timestamp"],
+            }],
+        }
+    elif preset == "teams":
+        payload = {
+            "@type": "MessageCard",
+            "@context": "http://schema.org/extensions",
+            "themeColor": f"{color_int:06X}",
+            "summary": summary_line,
+            "sections": [{
+                "activityTitle": f"{icon} EFA-NG {label}: {alert['title']}",
+                "facts": [
+                    {"name": "Host", "value": alert["hostname"]},
+                    {"name": "Category", "value": alert["category"]},
+                    {"name": "Timestamp", "value": alert["timestamp"]},
+                ],
+                "text": alert["message"],
+                "markdown": True,
+            }],
+        }
+    else:
+        payload = {
+            "source": "efa-ng",
+            "efa_version": read_efa_version(),
+            "hostname": alert["hostname"],
+            "severity": alert["severity"],
+            "category": alert["category"],
+            "alert_key": alert["key"],
+            "title": alert["title"],
+            "message": alert["message"],
+            "timestamp": alert["timestamp"],
+        }
+
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": f"EFA-NG-Alerts/{read_efa_version()}",
+    }
+    secret = (wh.get("secret") or "").strip()
+    if secret:
+        sig = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        headers["X-EFA-Signature"] = f"sha256={sig}"
+    auth_hdr = (wh.get("auth_header") or "").strip()
+    if auth_hdr:
+        headers["Authorization"] = auth_hdr
+
+    req = urllib.request.Request(url, data=raw, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            code = resp.getcode()
+            if 200 <= code < 300:
+                return True, f"HTTP {code}"
+            return False, f"HTTP {code}"
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code}: {e.reason}"
+    except Exception as e:
+        return False, str(e)[:200]
+
+
+def send_email(cfg: dict, alert: dict) -> tuple:
+    ecfg = cfg["channels"]["email"]
+    raw_to = (ecfg.get("to") or "").strip()
+    recipients = [x.strip() for x in re.split(r"[,;\s]+", raw_to) if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", x.strip())]
+    if not recipients:
+        return False, "No valid recipient email address configured"
+
+    host = alert["hostname"]
+    from_addr = (ecfg.get("from") or "").strip()
+    if not from_addr or not re.match(r"^[^@\s]+@[^@\s]+$", from_addr):
+        from_addr = f"efa-alerts@{host}"
+
+    icon, label, _ = severity_badge(alert["severity"])
+    subj = f"[EFA-NG {label}] {alert['title']} ({host})"
+    date_hdr = email.utils.formatdate(localtime=True)
+    body = (
+        f"EFA-NG Admin Alert Notification\n"
+        f"============================================================\n"
+        f"Severity : {label}\n"
+        f"Host     : {host}\n"
+        f"Check    : {alert['category']}\n"
+        f"Title    : {alert['title']}\n"
+        f"Time     : {alert['timestamp']}\n"
+        f"------------------------------------------------------------\n"
+        f"{alert['message']}\n"
+        f"------------------------------------------------------------\n"
+        f"Manage alert rules in MailWatch-NG -> Tools & Links -> Admin Alerts.\n"
+    )
+    raw_msg = (
+        f"From: EFA-NG Alerts <{from_addr}>\n"
+        f"To: {', '.join(recipients)}\n"
+        f"Subject: {subj}\n"
+        f"Date: {date_hdr}\n"
+        f"Auto-Submitted: auto-generated\n"
+        f"MIME-Version: 1.0\n"
+        f"Content-Type: text/plain; charset=UTF-8\n"
+        f"\n"
+        f"{body}"
+    )
+    try:
+        proc = subprocess.run(["/usr/sbin/sendmail", "-t", "-i"], input=raw_msg, text=True, capture_output=True, timeout=15)
+        if proc.returncode == 0:
+            return True, f"Queued for {len(recipients)} recipient(s)"
+        return False, (proc.stderr or proc.stdout or f"sendmail rc={proc.returncode}").strip()[:200]
+    except Exception as e:
+        return False, str(e)[:200]
+
+
+def dispatch_alert(cfg: dict, alert: dict, only_channel: str = "") -> dict:
+    results = {}
+    channels = cfg.get("channels", {})
+
+    def should_send(name: str) -> bool:
+        if only_channel:
+            return only_channel in (name, "all")
+        return bool(channels.get(name, {}).get("enabled", False))
+
+    if should_send("telegram"):
+        ok, msg = send_telegram(cfg, alert)
+        results["telegram"] = {"ok": ok, "message": msg}
+    if should_send("webhook"):
+        ok, msg = send_webhook(cfg, alert)
+        results["webhook"] = {"ok": ok, "message": msg}
+    if should_send("email"):
+        ok, msg = send_email(cfg, alert)
+        results["email"] = {"ok": ok, "message": msg}
+
+    append_history({
+        "timestamp": alert["timestamp"],
+        "key": alert["key"],
+        "severity": alert["severity"],
+        "category": alert["category"],
+        "title": alert["title"],
+        "message": alert["message"],
+        "channels": results,
+    })
+    return results
+
+
+# -----------------------------------------------------------------------------#
+# Evaluation & State Machine (Deduplication + Cooldown + Recovery)
+# -----------------------------------------------------------------------------#
+
+def run_health_and_alerts(cfg: dict, state: dict, send_notifications: bool = True, force_update_check: bool = False) -> dict:
+    hostname = get_hostname(cfg)
+    now_ts = time.time()
+    now_iso = utc_now_iso()
+
+    health = {
+        "checked_at": now_iso,
+        "hostname": hostname,
+        "services": check_services(cfg),
+        "mailq": check_mailq(cfg),
+        "tls": check_tls_certs(cfg),
+        "spam_storm": check_spam_storm(cfg),
+        "disk": check_disk(cfg),
+        "updates": check_updates(cfg, state, force=force_update_check),
+    }
+
+    # Build current active conditions map: key -> {severity, category, title, message}
+    current_conditions = {}
+
+    # 1. Services
+    if health["services"]["enabled"]:
+        for svc in health["services"]["services"]:
+            if not svc["monitored"]:
+                continue
+            key = f"service:{svc['name']}"
+            if not svc["ok"]:
+                current_conditions[key] = {
+                    "severity": "critical",
+                    "category": "services",
+                    "title": f"Service Down: {svc['name']}",
+                    "message": f"Critical service '{svc['name']}' is {svc['active']} (expected: active).",
+                }
+            else:
+                current_conditions[key] = {
+                    "severity": "ok",
+                    "category": "services",
+                    "title": f"Service Restored: {svc['name']}",
+                    "message": f"Critical service '{svc['name']}' is active again.",
+                }
+
+    # 2. Postfix Queue
+    if health["mailq"]["enabled"]:
+        mq = health["mailq"]
+        current_conditions["mailq"] = {
+            "severity": mq["status"],
+            "category": "mailq",
+            "title": "Postfix Mail Queue Backlog" if mq["status"] != "ok" else "Postfix Mail Queue Normal",
+            "message": mq["message"],
+        }
+
+    # 3. TLS Certificates
+    if health["tls"]["enabled"]:
+        for c in health["tls"]["certs"]:
+            key = f"tls:{c['path']}"
+            dl = c["days_left"]
+            if c["status"] != "ok":
+                if dl is None:
+                    msg = f"{c['label']} ({c['path']}) could not be parsed."
+                elif dl < 0:
+                    msg = f"{c['label']} ({c['subject_cn'] or c['path']}) EXPIRED {abs(dl)} days ago ({c['not_after']})!"
+                else:
+                    msg = f"{c['label']} ({c['subject_cn'] or c['path']}) expires in {dl} days ({c['not_after']})."
+                current_conditions[key] = {
+                    "severity": c["status"],
+                    "category": "tls",
+                    "title": f"TLS Certificate Expiring: {c['label']}",
+                    "message": msg,
+                }
+            else:
+                current_conditions[key] = {
+                    "severity": "ok",
+                    "category": "tls",
+                    "title": f"TLS Certificate Renewed: {c['label']}",
+                    "message": f"{c['label']} ({c['subject_cn'] or c['path']}) is valid for {dl} days ({c['not_after']}).",
+                }
+
+    # 4. Spam & Virus Storms
+    if health["spam_storm"]["enabled"]:
+        ss = health["spam_storm"]
+        current_conditions["spam_storm"] = {
+            "severity": ss["spam_status"],
+            "category": "spam_storm",
+            "title": "Spam Storm Detected" if ss["spam_status"] != "ok" else "Spam Volume Back to Normal",
+            "message": ss["spam_message"],
+        }
+        current_conditions["virus_storm"] = {
+            "severity": ss["virus_status"],
+            "category": "virus_storm",
+            "title": "Virus Outbreak Detected" if ss["virus_status"] != "ok" else "Virus Rate Back to Normal",
+            "message": ss["virus_message"],
+        }
+
+    # 5. Disk Space
+    if health["disk"]["enabled"]:
+        for m in health["disk"]["mounts"]:
+            key = f"disk:{m['path']}"
+            current_conditions[key] = {
+                "severity": m["status"],
+                "category": "disk",
+                "title": f"Disk Usage High: {m['path']}" if m["status"] != "ok" else f"Disk Usage Normal: {m['path']}",
+                "message": f"Partition {m['path']} is {m['used_pct']}% full ({m['free_gb']} GB free / {m['total_gb']} GB total).",
+            }
+
+    # 6. New EFA-NG Version (one-shot per version)
+    sent_count = 0
+    alerts_state = state.setdefault("alerts", {})
+    any_channel_enabled = any(
+        bool(cfg["channels"][c].get("enabled", False))
+        for c in ("telegram", "webhook", "email")
+    )
+
+    if send_notifications and cfg.get("enabled", True) and any_channel_enabled:
+        warn_cd = max(5, int(cfg.get("cooldown_minutes", 60))) * 60
+        crit_cd = max(5, int(cfg.get("critical_cooldown_minutes", 15))) * 60
+        send_recovery = bool(cfg.get("send_recovery", True))
+
+        for key, cond in current_conditions.items():
+            prev = alerts_state.get(key, {"severity": "ok", "last_sent_ts": 0})
+            prev_sev = prev.get("severity", "ok")
+            cur_sev = cond["severity"]
+            last_sent = float(prev.get("last_sent_ts", 0))
+
+            if cur_sev in ("warning", "critical"):
+                cd = crit_cd if cur_sev == "critical" else warn_cd
+                escalated = (prev_sev == "ok") or (prev_sev == "warning" and cur_sev == "critical")
+                cd_expired = (now_ts - last_sent) >= cd
+                if escalated or cd_expired:
+                    dispatch_alert(cfg, {
+                        "key": key,
+                        "severity": cur_sev,
+                        "category": cond["category"],
+                        "title": cond["title"],
+                        "message": cond["message"],
+                        "hostname": hostname,
+                        "timestamp": now_iso,
+                    })
+                    sent_count += 1
+                    alerts_state[key] = {"severity": cur_sev, "last_sent_ts": now_ts, "last_change_at": now_iso}
+                else:
+                    alerts_state[key] = {"severity": cur_sev, "last_sent_ts": last_sent, "last_change_at": prev.get("last_change_at", now_iso)}
+            else:
+                if prev_sev in ("warning", "critical") and send_recovery:
+                    dispatch_alert(cfg, {
+                        "key": key,
+                        "severity": "resolved",
+                        "category": cond["category"],
+                        "title": cond["title"],
+                        "message": cond["message"],
+                        "hostname": hostname,
+                        "timestamp": now_iso,
+                    })
+                    sent_count += 1
+                alerts_state[key] = {"severity": "ok", "last_sent_ts": 0, "last_change_at": now_iso}
+
+        # Version update alert (once per remote_version)
+        upd = health["updates"]
+        if upd["enabled"] and upd["update_available"]:
+            rver = upd["remote_version"]
+            if state.get("last_notified_version") != rver:
+                dispatch_alert(cfg, {
+                    "key": f"update:{rver}",
+                    "severity": "update",
+                    "category": "updates",
+                    "title": f"EFA-NG {rver} Available (current: {upd['local_version']})",
+                    "message": f"{upd['short_description'] or 'A new EFA-NG release is available.'} Upgrade: dnf clean all && dnf -y update eFa MailWatch",
+                    "hostname": hostname,
+                    "timestamp": now_iso,
+                })
+                state["last_notified_version"] = rver
+                sent_count += 1
+
+    state["last_check_at"] = now_iso
+    state["last_health"] = health
+    save_state(state)
+
+    return {"health": health, "alerts_sent": sent_count}
+
+
+# -----------------------------------------------------------------------------#
+# Status JSON Export (Strictly Redacted — Zero Secrets!)
+# -----------------------------------------------------------------------------#
+
+def build_safe_status(cfg: dict, state: dict, extra: dict = None) -> dict:
+    tg = cfg["channels"]["telegram"]
+    wh = cfg["channels"]["webhook"]
+    em = cfg["channels"]["email"]
+
+    safe_cfg = {
+        "enabled": bool(cfg.get("enabled", True)),
+        "hostname_label": cfg.get("hostname_label", ""),
+        "cooldown_minutes": int(cfg.get("cooldown_minutes", 60)),
+        "critical_cooldown_minutes": int(cfg.get("critical_cooldown_minutes", 15)),
+        "send_recovery": bool(cfg.get("send_recovery", True)),
+        "channels": {
+            "telegram": {
+                "enabled": bool(tg.get("enabled", False)),
+                "bot_token_set": bool((tg.get("bot_token") or "").strip()),
+                "bot_token_masked": mask_secret(tg.get("bot_token", "")),
+                "chat_id": tg.get("chat_id", ""),
+                "thread_id": str(tg.get("thread_id", "")),
+            },
+            "webhook": {
+                "enabled": bool(wh.get("enabled", False)),
+                "url": wh.get("url", ""),
+                "preset": wh.get("preset", "generic"),
+                "secret_set": bool((wh.get("secret") or "").strip()),
+                "auth_header_set": bool((wh.get("auth_header") or "").strip()),
+            },
+            "email": {
+                "enabled": bool(em.get("enabled", False)),
+                "to": em.get("to", ""),
+                "from": em.get("from", ""),
+            },
+        },
+        "checks": cfg.get("checks", DEFAULT_CONFIG["checks"]),
+    }
+
+    p_timer = subprocess.run(["systemctl", "is-active", "efa-alerts-check.timer"], text=True, capture_output=True, timeout=5)
+    timer_active = (p_timer.stdout or "").strip() == "active"
+
+    out = {
+        "updated_at": utc_now_iso(),
+        "hostname": get_hostname(cfg),
+        "efa_version": read_efa_version(),
+        "timer_active": timer_active,
+        "config": safe_cfg,
+        "health": state.get("last_health") or {},
+        "active_alerts": {
+            k: v for k, v in (state.get("alerts") or {}).items()
+            if isinstance(v, dict) and v.get("severity") in ("warning", "critical")
+        },
+        "history": load_history()[:50],
+        "last_request_id": "",
+        "last_action": "",
+        "last_ok": True,
+        "last_message": "",
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def write_status_json(cfg: dict, state: dict, extra: dict = None) -> dict:
+    st = build_safe_status(cfg, state, extra)
+    atomic_write_json(STATUS_PATH, st, mode=0o644)
+    return st
+
+
+# -----------------------------------------------------------------------------#
+# Pending Request Processor (MailWatch-NG -> root via systemd .path)
+# -----------------------------------------------------------------------------#
+
+def apply_settings_update(cfg: dict, payload: dict) -> tuple:
+    if not isinstance(payload, dict):
+        return False, "Invalid settings payload"
+
+    cfg["enabled"] = bool(payload.get("enabled", cfg.get("enabled", True)))
+    cfg["hostname_label"] = re.sub(r"[^a-zA-Z0-9._\- ]", "", str(payload.get("hostname_label", "")))[:80].strip()
+    cfg["cooldown_minutes"] = max(5, min(1440, int(payload.get("cooldown_minutes", cfg.get("cooldown_minutes", 60)))))
+    cfg["critical_cooldown_minutes"] = max(5, min(1440, int(payload.get("critical_cooldown_minutes", cfg.get("critical_cooldown_minutes", 15)))))
+    cfg["send_recovery"] = bool(payload.get("send_recovery", cfg.get("send_recovery", True)))
+
+    # Channels
+    ch = payload.get("channels") or {}
+    if isinstance(ch.get("telegram"), dict):
+        t = ch["telegram"]
+        cfg["channels"]["telegram"]["enabled"] = bool(t.get("enabled", False))
+        new_tok = str(t.get("bot_token", "")).strip()
+        if t.get("clear_token"):
+            cfg["channels"]["telegram"]["bot_token"] = ""
+        elif new_tok:
+            cfg["channels"]["telegram"]["bot_token"] = new_tok
+        cfg["channels"]["telegram"]["chat_id"] = re.sub(r"[^0-9a-zA-Z_\-@]", "", str(t.get("chat_id", "")))[:64]
+        tid = re.sub(r"[^0-9]", "", str(t.get("thread_id", "")))[:16]
+        cfg["channels"]["telegram"]["thread_id"] = tid
+
+    if isinstance(ch.get("webhook"), dict):
+        w = ch["webhook"]
+        cfg["channels"]["webhook"]["enabled"] = bool(w.get("enabled", False))
+        wurl = str(w.get("url", "")).strip()
+        if wurl and not re.match(r"^https?://", wurl, re.I):
+            return False, "Webhook URL must start with http:// or https://"
+        cfg["channels"]["webhook"]["url"] = wurl[:512]
+        preset = str(w.get("preset", "generic")).lower()
+        cfg["channels"]["webhook"]["preset"] = preset if preset in VALID_WEBHOOK_PRESETS else "generic"
+        if w.get("clear_secret"):
+            cfg["channels"]["webhook"]["secret"] = ""
+        elif str(w.get("secret", "")).strip():
+            cfg["channels"]["webhook"]["secret"] = str(w["secret"]).strip()[:256]
+        if w.get("clear_auth_header"):
+            cfg["channels"]["webhook"]["auth_header"] = ""
+        elif str(w.get("auth_header", "")).strip():
+            cfg["channels"]["webhook"]["auth_header"] = str(w["auth_header"]).strip()[:512]
+
+    if isinstance(ch.get("email"), dict):
+        e = ch["email"]
+        cfg["channels"]["email"]["enabled"] = bool(e.get("enabled", False))
+        cfg["channels"]["email"]["to"] = str(e.get("to", "")).strip()[:512]
+        cfg["channels"]["email"]["from"] = str(e.get("from", "")).strip()[:128]
+
+    # Checks
+    chk = payload.get("checks") or {}
+    if isinstance(chk.get("services"), dict):
+        s = chk["services"]
+        cfg["checks"]["services"]["enabled"] = bool(s.get("enabled", True))
+        if isinstance(s.get("units"), list):
+            clean_units = [u for u in s["units"] if u in ALL_KNOWN_SERVICES]
+            cfg["checks"]["services"]["units"] = clean_units
+        cfg["checks"]["services"]["check_dccifd"] = bool(s.get("check_dccifd", True))
+
+    if isinstance(chk.get("mailq"), dict):
+        m = chk["mailq"]
+        w_cnt = max(1, min(100000, int(m.get("warn_count", 50))))
+        c_cnt = max(w_cnt + 1, min(200000, int(m.get("crit_count", 200))))
+        cfg["checks"]["mailq"]["enabled"] = bool(m.get("enabled", True))
+        cfg["checks"]["mailq"]["warn_count"] = w_cnt
+        cfg["checks"]["mailq"]["crit_count"] = c_cnt
+        cfg["checks"]["mailq"]["deferred_age_warn_min"] = max(10, min(10080, int(m.get("deferred_age_warn_min", 120))))
+
+    if isinstance(chk.get("tls"), dict):
+        t = chk["tls"]
+        wd = max(2, min(180, int(t.get("warn_days", 14))))
+        cd = max(0, min(wd - 1, int(t.get("crit_days", 5))))
+        cfg["checks"]["tls"]["enabled"] = bool(t.get("enabled", True))
+        cfg["checks"]["tls"]["warn_days"] = wd
+        cfg["checks"]["tls"]["crit_days"] = cd
+
+    if isinstance(chk.get("spam_storm"), dict):
+        ss = chk["spam_storm"]
+        cfg["checks"]["spam_storm"]["enabled"] = bool(ss.get("enabled", True))
+        cfg["checks"]["spam_storm"]["window_minutes"] = max(10, min(360, int(ss.get("window_minutes", 60))))
+        cfg["checks"]["spam_storm"]["min_spam_count"] = max(5, min(100000, int(ss.get("min_spam_count", 50))))
+        cfg["checks"]["spam_storm"]["spam_rate_pct"] = max(10.0, min(100.0, float(ss.get("spam_rate_pct", 70.0))))
+        cfg["checks"]["spam_storm"]["spike_multiplier"] = max(1.5, min(20.0, float(ss.get("spike_multiplier", 3.0))))
+        cfg["checks"]["spam_storm"]["virus_count_crit"] = max(1, min(10000, int(ss.get("virus_count_crit", 5))))
+
+    if isinstance(chk.get("disk"), dict):
+        dk = chk["disk"]
+        wp = max(50, min(98, int(dk.get("warn_pct", 85))))
+        cp = max(wp + 1, min(99, int(dk.get("crit_pct", 95))))
+        cfg["checks"]["disk"]["enabled"] = bool(dk.get("enabled", True))
+        cfg["checks"]["disk"]["warn_pct"] = wp
+        cfg["checks"]["disk"]["crit_pct"] = cp
+
+    if isinstance(chk.get("updates"), dict):
+        up = chk["updates"]
+        cfg["checks"]["updates"]["enabled"] = bool(up.get("enabled", True))
+        cfg["checks"]["updates"]["check_interval_hours"] = max(1, min(168, int(up.get("check_interval_hours", 6))))
+
+    save_config(cfg)
+    return True, "Alert settings saved successfully"
+
+
+def process_pending() -> None:
+    if not os.path.isfile(PENDING_PATH):
+        return
+    try:
+        with open(PENDING_PATH, "r", encoding="utf-8") as fh:
+            req = json.load(fh)
+    except Exception:
+        try:
+            os.unlink(PENDING_PATH)
+        except OSError:
+            pass
+        return
+    finally:
+        # Always remove pending file immediately so sensitive tokens never linger on disk
+        try:
+            if os.path.isfile(PENDING_PATH):
+                os.unlink(PENDING_PATH)
+        except OSError:
+            pass
+
+    req_id = str(req.get("request_id", ""))
+    action = str(req.get("action", ""))
+    payload = req.get("payload") or {}
+
+    cfg = load_config()
+    state = load_state()
+    ok = True
+    msg = ""
+
+    if action == "update_settings":
+        ok, msg = apply_settings_update(cfg, payload)
+        if ok:
+            run_health_and_alerts(cfg, state, send_notifications=False)
+    elif action == "run_check_now":
+        res = run_health_and_alerts(cfg, state, send_notifications=True, force_update_check=True)
+        msg = f"Health check completed ({res['alerts_sent']} notification(s) dispatched)"
+    elif action == "test_channel":
+        ch_name = str(payload.get("channel", "all")).lower()
+        if ch_name not in ("telegram", "webhook", "email", "all"):
+            ok = False
+            msg = "Invalid channel"
+        else:
+            test_alert = {
+                "key": f"test:{ch_name}",
+                "severity": "info",
+                "category": "test",
+                "title": f"Test Notification ({ch_name})",
+                "message": f"This is a test alert from EFA-NG {read_efa_version()} on {get_hostname(cfg)}. Delivery is working!",
+                "hostname": get_hostname(cfg),
+                "timestamp": utc_now_iso(),
+            }
+            res = dispatch_alert(cfg, test_alert, only_channel=ch_name)
+            if not res:
+                ok = False
+                msg = "No channel selected or configured"
+            else:
+                parts = []
+                all_ok = True
+                for k, v in res.items():
+                    if not v["ok"]:
+                        all_ok = False
+                    parts.append(f"{k}: {'OK' if v['ok'] else 'FAILED'} ({v['message']})")
+                ok = all_ok
+                msg = "; ".join(parts)
+    elif action == "clear_history":
+        save_history([])
+        msg = "Alert history cleared"
+    else:
+        ok = False
+        msg = f"Unknown action: {action}"
+
+    write_status_json(cfg, state, {
+        "last_request_id": req_id,
+        "last_action": action,
+        "last_ok": ok,
+        "last_message": msg,
+    })
+
+
+def _dispatch(args) -> int:
+    if args.init_defaults:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        os.chmod(DATA_DIR, 0o750)
+        cfg = load_config()
+        save_config(cfg)
+        state = load_state()
+        run_health_and_alerts(cfg, state, send_notifications=False)
+        write_status_json(cfg, state, {"last_action": "init_defaults", "last_ok": True})
+        return 0
+
+    if args.process_pending:
+        process_pending()
+        return 0
+
+    if args.enable or args.disable:
+        cfg = load_config()
+        cfg["enabled"] = bool(args.enable)
+        save_config(cfg)
+        state = load_state()
+        write_status_json(cfg, state, {"last_action": "toggle", "last_ok": True})
+        print(f"Admin alerting {'ENABLED' if cfg['enabled'] else 'DISABLED'}.")
+        return 0
+
+    if args.test:
+        cfg = load_config()
+        state = load_state()
+        ch = args.test.lower()
+        test_alert = {
+            "key": f"test:{ch}",
+            "severity": "info",
+            "category": "test",
+            "title": f"CLI Test Notification ({ch})",
+            "message": f"Test alert from EFA-NG {read_efa_version()} on {get_hostname(cfg)}.",
+            "hostname": get_hostname(cfg),
+            "timestamp": utc_now_iso(),
+        }
+        res = dispatch_alert(cfg, test_alert, only_channel=ch)
+        write_status_json(cfg, state, {"last_action": "test_cli", "last_ok": all(v["ok"] for v in res.values()) if res else False})
+        print(json.dumps(res, indent=2))
+        return 0 if (res and all(v["ok"] for v in res.values())) else 1
+
+    if args.check:
+        cfg = load_config()
+        state = load_state()
+        res = run_health_and_alerts(cfg, state, send_notifications=True, force_update_check=bool(args.force_update_check))
+        write_status_json(cfg, state, {"last_action": "scheduled_check", "last_ok": True})
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            h = res["health"]
+            print(f"Checked at  : {h['checked_at']}")
+            print(f"Services    : {h['services']['status'].upper()} ({h['services']['down_count']} down / {h['services']['total_monitored']} monitored)")
+            print(f"Postfix Q   : {h['mailq']['status'].upper()} ({h['mailq']['total']} total, {h['mailq']['deferred']} deferred)")
+            print(f"TLS Certs   : {h['tls']['status'].upper()} (min {h['tls']['min_days_left']} days left across {len(h['tls']['certs'])} cert(s))")
+            print(f"Spam/Virus  : {h['spam_storm']['status'].upper()} ({h['spam_storm']['spam_count']}/{h['spam_storm']['total_messages']} spam, {h['spam_storm']['virus_count']} virus in {h['spam_storm']['window_minutes']}m)")
+            print(f"Disk        : {h['disk']['status'].upper()} (max {h['disk']['max_used_pct']}% used)")
+            print(f"EFA Update  : {h['updates']['local_version']} -> {h['updates']['remote_version']} ({'UPDATE AVAILABLE' if h['updates']['update_available'] else 'up to date'})")
+            print(f"Alerts Sent : {res['alerts_sent']}")
+        return 0
+
+    # Default: --status
+    cfg = load_config()
+    state = load_state()
+    if not state.get("last_health"):
+        run_health_and_alerts(cfg, state, send_notifications=False)
+    st = write_status_json(cfg, state)
+    if args.json:
+        print(json.dumps(st, indent=2))
+        return 0
+    ch = st["config"]["channels"]
+    h = st["health"]
+    print(f"Alerting Enabled : {'YES' if st['config']['enabled'] else 'NO'}")
+    print(f"Monitor Timer    : {'active' if st['timer_active'] else 'inactive'}")
+    print(f"Telegram Channel : {'ENABLED (' + ch['telegram']['chat_id'] + ')' if ch['telegram']['enabled'] else 'disabled'}")
+    print(f"Webhook Channel  : {'ENABLED (' + ch['webhook']['preset'] + ')' if ch['webhook']['enabled'] else 'disabled'}")
+    print(f"Email Channel    : {'ENABLED (' + ch['email']['to'] + ')' if ch['email']['enabled'] else 'disabled'}")
+    if h:
+        print(f"Services         : {h['services']['status'].upper()} ({h['services']['down_count']} down / {h['services']['total_monitored']} monitored)")
+        print(f"Postfix Queue    : {h['mailq']['status'].upper()} ({h['mailq']['total']} total, {h['mailq']['deferred']} deferred)")
+        print(f"TLS Certs        : {h['tls']['status'].upper()} (min {h['tls']['min_days_left']} days left)")
+        print(f"Spam/Virus (1h)  : {h['spam_storm']['status'].upper()} ({h['spam_storm']['spam_count']} spam, {h['spam_storm']['virus_count']} virus)")
+        print(f"Disk Max Used    : {h['disk']['status'].upper()} ({h['disk']['max_used_pct']}%)")
+        print(f"EFA-NG Version   : {h['updates']['local_version']} (latest: {h['updates']['remote_version']})")
+    print(f"Active Alerts    : {len(st['active_alerts'])}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="EFA-NG Admin Alerting & Health Monitor")
+    ap.add_argument("--init-defaults", action="store_true", help="Initialize defaults and write status JSON")
+    ap.add_argument("--check", action="store_true", help="Run all health checks and dispatch alerts")
+    ap.add_argument("--force-update-check", action="store_true", help="Bypass version check cache")
+    ap.add_argument("--status", action="store_true", help="Show current alert configuration & health summary")
+    ap.add_argument("--test", choices=("telegram", "webhook", "email", "all"), help="Send a test alert to specified channel")
+    ap.add_argument("--process-pending", action="store_true", help="Process pending JSON request from MailWatch-NG")
+    ap.add_argument("--enable", action="store_true", help="Enable admin alerting")
+    ap.add_argument("--disable", action="store_true", help="Disable admin alerting")
+    ap.add_argument("--json", action="store_true", help="Output JSON")
+    args = ap.parse_args()
+
+    needs_lock = bool(
+        args.init_defaults or args.process_pending or args.check or args.enable or args.disable or args.test
+    )
+    lock_fh = None
+    if needs_lock:
+        try:
+            lock_fh = open(LOCK_PATH, "a+", encoding="utf-8")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            lock_fh = None
+
+    try:
+        return _dispatch(args)
+    finally:
+        if lock_fh is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                lock_fh.close()
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

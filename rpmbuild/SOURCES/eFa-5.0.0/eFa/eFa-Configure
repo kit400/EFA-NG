@@ -59,6 +59,7 @@ shopt -s extglob
 . /var/eFa/lib/eFa-Configure/func_trustednetworks
 . /var/eFa/lib/eFa-Configure/func_firewall
 . /var/eFa/lib/eFa-Configure/func_sasl
+. /var/eFa/lib/eFa-Configure/func_alerts
 
 # Configuration & UI mode
 CONFIG_FILE="/etc/eFa/eFa-Configure.conf"
@@ -332,6 +333,7 @@ func_dispatch_choice() {
     18) func_fail2ban ;;
     19) func_backup-settings ;;
     20) func_firewall ;;
+    21) func_alerts ;;
     M|m) func_switch_ui_mode ;;
     T|t) UI_MODE="tui"; func_tui_menu ;;
     R|r) return 0 ;;
@@ -430,6 +432,10 @@ show_modern_menu() {
   if efa_is_new_in "6.1.0"; then
     spam_item_modern="  8) Spam Filter Settings \E[1;30;42m NEW \E[00m   "
   fi
+  local alerts_item_modern=" 21) Admin Alerts & Monitoring    "
+  if efa_is_new_in "6.2.0"; then
+    alerts_item_modern=" 21) Admin Alerts/Monitor \E[1;30;42m NEW \E[00m   "
+  fi
   echo -e " ${bold}┌─ SYSTEM & NETWORK ───────────────┐  ┌─ MAIL & FILTERING ───────────────┐${clean}"
   echo -e " ${bold}│${clean}  1) Shell Access (Bash)          ${bold}│  │${clean}  6) MailWatch Settings           ${bold}│${clean}"
   echo -e " ${bold}│${clean}  2) Reboot System                ${bold}│  │${clean}${mail_item_modern}${bold}│${clean}"
@@ -443,6 +449,7 @@ show_modern_menu() {
   echo -e " ${bold}│${clean} 17) Webmin Control Panel         ${bold}│  │${clean} 13) Update System & Packages     ${bold}│${clean}"
   echo -e " ${bold}│${clean} 18) Fail2Ban Protection          ${bold}│  │${clean} 14) Maintenance Mode (Toggle)    ${bold}│${clean}"
   echo -e " ${bold}│${clean} 20) Firewall & Access Control    ${bold}│  │${clean} 19) Auto-Backup Settings         ${bold}│${clean}"
+  echo -e " ${bold}│${clean}                                  ${bold}│  │${clean}${alerts_item_modern}${bold}│${clean}"
   echo -e " ${bold}└──────────────────────────────────┘  └──────────────────────────────────┘${clean}"
   echo ""
   echo -e "   ${bold}0)${clean} Logout (SSH)      ${bold}M)${clean} Switch UI Mode (Classic/TUI)      ${bold}R)${clean} Refresh"
@@ -480,6 +487,7 @@ show_classic_menu() {
   echo -e "${spam_item_classic}18) Fail2Ban"
   echo -e "9) MariaDB Recovery                   19) Auto-Backup settings"
   echo -e "                                      20) Firewall & Access Control"
+  echo -e "                                      21) Admin Alerts & Monitoring$(efa_new_badge '6.2.0')"
   echo -e ""
   echo -e "M) Switch to Modern Mode              T) Open TUI Dialog"
   echo -e ""
@@ -506,6 +514,10 @@ func_tui_menu() {
   if efa_is_new_in "6.1.0"; then
     spam_item_tui="Spam Filter Settings (Threat Intel) [NEW]"
   fi
+  local alerts_item_tui="Admin Alerts & Health Monitor"
+  if efa_is_new_in "6.2.0"; then
+    alerts_item_tui="Admin Alerts & Health Monitor [NEW]"
+  fi
   while true; do
     CHOICE=$(whiptail --title "EFA-NG Configuration Console" \
       --backtitle "EFA-NG Project (https://efa-ng.space.ua | Support: https://t.me/EFA_NG)" \
@@ -530,6 +542,7 @@ func_tui_menu() {
       "18" "Fail2Ban Protection" \
       "19" "Auto-Backup Settings" \
       "20" "Firewall & Access Control" \
+      "21" "$alerts_item_tui" \
       "M"  "Switch UI Mode (Classic / Modern / TUI)" \
       "0"  "Logout from SSH" \
       3>&1 1>&2 2>&3)

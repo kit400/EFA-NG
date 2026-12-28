@@ -210,6 +210,16 @@ if [[ -f /usr/lib/systemd/system/efa-threatintel-apply.path ]]; then
     systemctl enable --now efa-threatintel-sync.timer >/dev/null 2>&1 || true
 fi
 
+# Initialize eFa-Alerts (Admin Alerting & Health Monitor)
+if [[ -x /usr/sbin/eFa-Alerts ]]; then
+    /usr/sbin/eFa-Alerts --init-defaults >/dev/null 2>&1 || true
+fi
+if [[ -f /usr/lib/systemd/system/efa-alerts-apply.path ]]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now efa-alerts-apply.path >/dev/null 2>&1 || true
+    systemctl enable --now efa-alerts-check.timer >/dev/null 2>&1 || true
+fi
+
 if [[ ! -e /etc/sysconfig/eFa-Daily-DMARC ]]; then
   echo 'SENDREPORTS="yes"' > /etc/sysconfig/eFa-Daily-DMARC
 fi

@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch for MailWatch-NG Admin Alerts configuration requests
+Documentation=https://efa-ng.space.ua
+
+[Path]
+PathExists=/var/lib/httpd/efa-alerts.pending.json
+Unit=efa-alerts-apply.service
+
+[Install]
+WantedBy=multi-user.target
