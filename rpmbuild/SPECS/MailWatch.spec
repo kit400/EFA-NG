@@ -26,7 +26,7 @@
 #-----------------------------------------------------------------------------#
 Summary:       MailWatch Web Front-End for MailScanner (EFA-NG Fork)
 Name:          MailWatch
-Version:       6.0.13
+Version:       6.1.0
 Epoch:         1
 Release:       1.eFa%{?dist}
 License:       GNU GPL v2

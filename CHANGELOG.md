@@ -5,6 +5,19 @@ All notable changes to the EFA-NG (Email Filter Appliance - Next Generation) pro
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.1.0] - 2026-12-28
+
+### Added
+- **EFA-NG Community Threat Intelligence Network (`eFa-ThreatIntel`, `EfaCommunityIntel.pm`, `threat_intel.php`)**:
+  - **Privacy-First Zero-PII Shared Reputation Network**: Participating EFA-NG gateways share strictly anonymized public sending IP indicators and daily SpamAssassin/RBL/DCC hit counts (never email addresses, subjects, domains, headers, or message bodies) with the central Hub at `https://efa-ng.space.ua`.
+  - **Ed25519-Signed Local Feed & SpamAssassin Plugin**: Every 15 minutes (`efa-threatintel-sync.timer`), nodes fetch and cryptographically verify the Ed25519-signed community feed into an atomic read-only SQLite database (`/var/lib/efa-threatintel/intel.sqlite`). The `EfaCommunityIntel.pm` SpamAssassin plugin applies soft additive scores: `EFA_COMM_MED` (+1.0), `EFA_COMM_HIGH` (+2.2), and `EFA_COMM_CRIT` (+3.5).
+  - **Anti-Poisoning Quorum, ESP Protection & FP Veto**: Requires multi-node distinct `/24` subnet consensus (preventing single-node or Sybil poisoning), permanently protects 17 major ESP/cloud mail CIDRs (Google Workspace, Microsoft 365, Apple iCloud, Proton Mail, public DNS), decays scores automatically within 48–72 hours, and immediately delists any IP with >= 2 independent False Positive quarantine releases.
+  - **Transparent Opt-Out & Full Admin Control**: Enabled in `bidirectional` mode by default with instant one-click switching to `consume_only`, `share_only`, or `disabled` in MailWatch-NG (**Tools & Links → Community Threat Intelligence**) and `eFa-Configure` (**Spam Settings → Community Threat Intelligence**). Includes **Preview Next Payload** (JSON inspection), local **IP Lookup**, customizable tier scores, anonymous UUIDv4 node rotation, and SELinux-safe systemd `.path` bridge (`efa-threatintel-apply.path`, zero `sudo` for Apache).
+  - **Community Threat Intelligence Effectiveness Report (`rep_threat_intel.php`)**: New report in **Reports** with ECharts daily tier trends, precision & decisive catch tracking, FP rate monitoring, CSV export, and clickable Top IP drill-down into `rep_message_listing.php`.
+  - **Live CTI Badges in Message Detail (`detail.php`)**: Displays real-time read-only Community Threat Intel tier, confidence, node count, and TTL badges directly beside the sender IP.
+  - **Public Network Dashboard (`https://efa-ng.space.ua/threat-intel`)**: Live network statistics, public IP Reputation Lookup, and 30-day community SpamAssassin/RBL/DCC effectiveness rankings.
+  - Version-aware **`NEW`** badges (`6.1.0`) added to both child and top-level navigation items across MailWatch-NG and `eFa-Configure`.
+
 ## [6.0.13] - 2026-12-27
 
 ### Added
