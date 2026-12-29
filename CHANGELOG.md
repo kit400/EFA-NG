@@ -5,6 +5,26 @@ All notable changes to the EFA-NG (Email Filter Appliance - Next Generation) pro
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.3.0] - 2026-12-29
+
+### Added
+- **Lightweight MailWatch-NG Mobile Frontend (PWA) (`mobile.php`, `m.php`, auto-detection prompt)**:
+  - **Mobile-First Quarantine Triage & 1-Tap Release**: Fast, thumb-friendly interface for End-Users, Domain Admins, and Global Admins accessible at `/mailscanner/mobile.php` (or `/mailscanner/m.php`), installable as a Progressive Web App (PWA) via dynamic manifest (`mobile.php?manifest=1`).
+  - **Auto-Detection Prompt**: Opening the Desktop UI on a phone or tablet automatically detects the mobile device and presents a clean **Switch to Mobile / Stay on Desktop** dialog with a *"Remember my choice on this device"* option (cookie/session persistence and seamless return to Full Desktop UI).
+  - **Blocked Messages by Default**: Opens directly to unreleased **Blocked** messages (spam, high-spam, virus/infected, blocklisted) with live search, **1-tap Release**, **Release & Learn Ham**, **Allow / Block Sender**, safe plain-text & SpamAssassin rule preview sheet, Dark/Light theme, and quick filters for **All (Last 10)**, **Clean**, and **Released**.
+  - **Admin Gateway Health Tab**: Displays real-time critical services, Postfix queue backlog, TLS certificate expiry, 24h Spam/Blocked counters, Community Threat Intelligence feed status, and a 1-tap remote Health Check button.
+  - Version-aware **`NEW`** (`6.3.0`) badges on both child and parent navigation menus.
+
+### Fixed
+- **SpamAssassin 4.0.1 TXREP Runaway Score Bug (`+1,200+` False Positives)** (`EfaSQLBasedAddrList.pm`, `z_efa_txrep_fix.cf`):
+  - Added an upgrade-safe drop-in factory (`Mail::SpamAssassin::EfaSQLBasedAddrList`) fixing two interacting upstream SpamAssassin 4.0.1 `SQLBasedAddrList.pm` bugs: Perl DBI `'0E0'` truthy early return on `WELCOMELIST_OUT` queries and `ON DUPLICATE KEY UPDATE msgcount = 1` resetting message counts while accumulating `totscore` indefinitely.
+  - Enforces per-message write clamping and read-side average clamping (`[-50, +50]`) so legacy or poisoned entries can never inject runaway TXREP penalties.
+  - Automatically switches `txrep_factory`, migrates legacy `count` → `msgcount` columns if present, and prunes only corrupted/runaway `txrep` rows (preserving healthy reputation history) during upgrades (`update.sh`), eFa 5 → 6 migrations (`eFa-Migrate`), restores (`func_systemrestore`), and daily `/etc/cron.daily/trim-txrep`.
+- **False `DKIM_INVALID` on Large Messages (`> 100–250 KB`)** (`EfaAuthResDKIM.pm`, `96_efa_authres_dkim.cf`):
+  - Added lightweight SpamAssassin plugin `Mail::SpamAssassin::Plugin::EfaAuthResDKIM` bridging trusted local OpenDKIM `Authentication-Results` (verified on the full, untruncated message in Postfix) into SpamAssassin's native `suppl_attrib->{dkim_signatures}` API (used by both `DKIM` and `DMARC` plugins).
+  - Eliminates 100% false `DKIM_INVALID` failures caused by MailScanner's `Max SpamAssassin Size = 100k continue 150k` truncation on messages of any size without increasing RAM/CPU usage, while also removing duplicate DKIM DNS/crypto work across all emails.
+  - Protected against header spoofing via OpenDKIM's built-in `KeepAuthResults = false` stripping, strict top-of-message position enforcement (above the 2nd `Received:` header), and local `authserv-id` matching; automatically synced with Postfix/OpenDKIM status in `update.sh`, `eFa-Migrate`, `eFa-Commit`, and `eFa-Configure`.
+
 ## [6.2.0] - 2026-12-29
 
 ### Added
