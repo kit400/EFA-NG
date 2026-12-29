@@ -960,6 +960,17 @@ EOF
   [ $? -ne 0 ] && exit 1
   systemctl enable opendkim
   [ $? -ne 0 ] && exit 1
+  if [[ -f /etc/mail/spamassassin/96_efa_authres_dkim.cf ]]; then
+    _dkim_authserv=$(postconf -h myhostname 2>/dev/null || hostname -f 2>/dev/null || true)
+    sed -i -E 's/^[[:space:]]*efa_authres_dkim_enabled[[:space:]]+.*/  efa_authres_dkim_enabled 1/' /etc/mail/spamassassin/96_efa_authres_dkim.cf
+    if [[ -n "$_dkim_authserv" ]]; then
+      if grep -qE '^[[:space:]]*efa_authres_dkim_authserv[[:space:]]+' /etc/mail/spamassassin/96_efa_authres_dkim.cf; then
+        sed -i -E "s/^[[:space:]]*efa_authres_dkim_authserv[[:space:]]+.*/  efa_authres_dkim_authserv $_dkim_authserv/" /etc/mail/spamassassin/96_efa_authres_dkim.cf
+      else
+        sed -i "/^[[:space:]]*efa_authres_dkim_enabled/a\\  efa_authres_dkim_authserv $_dkim_authserv" /etc/mail/spamassassin/96_efa_authres_dkim.cf
+      fi
+    fi
+  fi
   systemctl enable fail2ban
   [ $? -ne 0 ] && exit 1
   systemctl enable clamav-freshclam

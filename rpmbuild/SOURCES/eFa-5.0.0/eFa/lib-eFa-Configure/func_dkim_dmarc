@@ -59,6 +59,22 @@ function func_dkim-dmarc() {
       systemctl enable opendkim
       systemctl reload postfix
 
+      if [[ -f /etc/mail/spamassassin/96_efa_authres_dkim.cf ]]; then
+        _dkim_authserv=$(awk '/^[[:space:]]*AuthservID[[:space:]]+/ {print $2; exit}' /etc/opendkim.conf 2>/dev/null || true)
+        if [[ -z "$_dkim_authserv" || "${_dkim_authserv^^}" == "HOSTNAME" ]]; then
+          _dkim_authserv=$(postconf -h myhostname 2>/dev/null || hostname -f 2>/dev/null || true)
+        fi
+        sed -i -E 's/^[[:space:]]*efa_authres_dkim_enabled[[:space:]]+.*/  efa_authres_dkim_enabled 1/' /etc/mail/spamassassin/96_efa_authres_dkim.cf
+        if [[ -n "$_dkim_authserv" ]]; then
+          if grep -qE '^[[:space:]]*efa_authres_dkim_authserv[[:space:]]+' /etc/mail/spamassassin/96_efa_authres_dkim.cf; then
+            sed -i -E "s/^[[:space:]]*efa_authres_dkim_authserv[[:space:]]+.*/  efa_authres_dkim_authserv $_dkim_authserv/" /etc/mail/spamassassin/96_efa_authres_dkim.cf
+          else
+            sed -i "/^[[:space:]]*efa_authres_dkim_enabled/a\\  efa_authres_dkim_authserv $_dkim_authserv" /etc/mail/spamassassin/96_efa_authres_dkim.cf
+          fi
+        fi
+        systemctl restart mailscanner >/dev/null 2>&1 || true
+      fi
+
       ln -s /usr/sbin/eFa-Weekly-DMARC /etc/cron.weekly/eFa-Weekly-DMARC >/dev/null 2>&1
       ln -s /usr/sbin/eFa-Daily-DMARC /etc/cron.daily/eFa-Daily-DMARC >/dev/null 2>&1
 
@@ -121,6 +137,11 @@ function func_dkim-dmarc() {
       systemctl stop opendkim
       systemctl disable opendkim
       systemctl reload postfix
+
+      if [[ -f /etc/mail/spamassassin/96_efa_authres_dkim.cf ]]; then
+        sed -i -E 's/^[[:space:]]*efa_authres_dkim_enabled[[:space:]]+.*/  efa_authres_dkim_enabled 0/' /etc/mail/spamassassin/96_efa_authres_dkim.cf
+        systemctl restart mailscanner >/dev/null 2>&1 || true
+      fi
 
       rm -f /etc/cron.weekly/eFa-Weekly-DMARC > /dev/null 2>&1
       rm -f /etc/cron.daily/eFa-Daily-DMARC > /dev/null 2>&1

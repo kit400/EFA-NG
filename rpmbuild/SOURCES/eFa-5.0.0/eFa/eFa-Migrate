@@ -835,12 +835,34 @@ execute_migration() {
             --exclude="spamassassin-spamc.rc" \
             --exclude="spamassassin-helper.sh" \
             --exclude="z_efa_txrep_fix.cf" \
+            --exclude="96_efa_authres_dkim.cf" \
             --exclude="97_efa_community_intel.cf" \
             --exclude="98_efa_dcc_tuning.cf" \
             --exclude="99_efa_dnsbl.cf" \
             --exclude="EfaCommunityIntel.pm" 2>/dev/null || mig_errors=$((mig_errors + 1))
         chown root:root /etc/mail/spamassassin/*.cf 2>/dev/null || true
         chmod 0644 /etc/mail/spamassassin/*.cf 2>/dev/null || true
+
+        # Sync EfaAuthResDKIM authserv-id with target Postfix/OpenDKIM config
+        if [[ -f /etc/mail/spamassassin/96_efa_authres_dkim.cf ]]; then
+            _dkim_milter=$(postconf -h smtpd_milters 2>/dev/null | grep -E '(127\.0\.0\.1|localhost):8891' || true)
+            _dkim_authserv=$(awk '/^[[:space:]]*AuthservID[[:space:]]+/ {print $2; exit}' /etc/opendkim.conf 2>/dev/null || true)
+            if [[ -z "$_dkim_authserv" || "${_dkim_authserv^^}" == "HOSTNAME" ]]; then
+                _dkim_authserv=$(postconf -h myhostname 2>/dev/null || hostname -f 2>/dev/null || true)
+            fi
+            if [[ -n "$_dkim_milter" ]]; then
+                sed -i -E 's/^[[:space:]]*efa_authres_dkim_enabled[[:space:]]+.*/  efa_authres_dkim_enabled 1/' /etc/mail/spamassassin/96_efa_authres_dkim.cf
+            else
+                sed -i -E 's/^[[:space:]]*efa_authres_dkim_enabled[[:space:]]+.*/  efa_authres_dkim_enabled 0/' /etc/mail/spamassassin/96_efa_authres_dkim.cf
+            fi
+            if [[ -n "$_dkim_authserv" ]]; then
+                if grep -qE '^[[:space:]]*efa_authres_dkim_authserv[[:space:]]+' /etc/mail/spamassassin/96_efa_authres_dkim.cf; then
+                    sed -i -E "s/^[[:space:]]*efa_authres_dkim_authserv[[:space:]]+.*/  efa_authres_dkim_authserv $_dkim_authserv/" /etc/mail/spamassassin/96_efa_authres_dkim.cf
+                else
+                    sed -i "/^[[:space:]]*efa_authres_dkim_enabled/a\\  efa_authres_dkim_authserv $_dkim_authserv" /etc/mail/spamassassin/96_efa_authres_dkim.cf
+                fi
+            fi
+        fi
 
         # Verify SpamAssassin rule syntax
         spamassassin --lint >/dev/null 2>&1 || true

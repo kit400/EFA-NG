@@ -220,6 +220,27 @@ if [[ -f /usr/lib/systemd/system/efa-alerts-apply.path ]]; then
     systemctl enable --now efa-alerts-check.timer >/dev/null 2>&1 || true
 fi
 
+# Sync EfaAuthResDKIM plugin config with local OpenDKIM AuthservID / Postfix milter status
+if [[ -f /etc/mail/spamassassin/96_efa_authres_dkim.cf ]]; then
+    _dkim_milter=$(postconf -h smtpd_milters 2>/dev/null | grep -E '(127\.0\.0\.1|localhost):8891' || true)
+    _dkim_authserv=$(awk '/^[[:space:]]*AuthservID[[:space:]]+/ {print $2; exit}' /etc/opendkim.conf 2>/dev/null || true)
+    if [[ -z "$_dkim_authserv" || "${_dkim_authserv^^}" == "HOSTNAME" ]]; then
+        _dkim_authserv=$(postconf -h myhostname 2>/dev/null || hostname -f 2>/dev/null || true)
+    fi
+    if [[ -n "$_dkim_milter" ]]; then
+        sed -i -E 's/^[[:space:]]*efa_authres_dkim_enabled[[:space:]]+.*/  efa_authres_dkim_enabled 1/' /etc/mail/spamassassin/96_efa_authres_dkim.cf
+    else
+        sed -i -E 's/^[[:space:]]*efa_authres_dkim_enabled[[:space:]]+.*/  efa_authres_dkim_enabled 0/' /etc/mail/spamassassin/96_efa_authres_dkim.cf
+    fi
+    if [[ -n "$_dkim_authserv" ]]; then
+        if grep -qE '^[[:space:]]*efa_authres_dkim_authserv[[:space:]]+' /etc/mail/spamassassin/96_efa_authres_dkim.cf; then
+            sed -i -E "s/^[[:space:]]*efa_authres_dkim_authserv[[:space:]]+.*/  efa_authres_dkim_authserv $_dkim_authserv/" /etc/mail/spamassassin/96_efa_authres_dkim.cf
+        else
+            sed -i "/^[[:space:]]*efa_authres_dkim_enabled/a\\  efa_authres_dkim_authserv $_dkim_authserv" /etc/mail/spamassassin/96_efa_authres_dkim.cf
+        fi
+    fi
+fi
+
 # Switch MailScanner SpamAssassin txrep_factory to EfaSQLBasedAddrList (fixes SA 4.0.1 runaway score bug)
 if [[ -f /etc/MailScanner/spamassassin.conf ]] && [[ -f /usr/share/perl5/vendor_perl/Mail/SpamAssassin/EfaSQLBasedAddrList.pm ]]; then
     sed -i -E 's/^([[:space:]]*txrep_factory[[:space:]]+)Mail::SpamAssassin::SQLBasedAddrList([[:space:]]*)$/\1Mail::SpamAssassin::EfaSQLBasedAddrList\2/' /etc/MailScanner/spamassassin.conf

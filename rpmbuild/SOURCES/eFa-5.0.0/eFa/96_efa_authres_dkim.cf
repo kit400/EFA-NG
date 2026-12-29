@@ -1,0 +1,10 @@
+# EFA-NG: Bridge trusted local OpenDKIM Authentication-Results into SpamAssassin DKIM/DMARC
+# Fixes false DKIM_INVALID on messages larger than MailScanner's Max SpamAssassin Size
+# (where MailScanner truncates the body passed to SpamAssassin) without increasing
+# MailScanner/SpamAssassin memory or CPU usage.
+
+loadplugin Mail::SpamAssassin::Plugin::EfaAuthResDKIM
+
+ifplugin Mail::SpamAssassin::Plugin::EfaAuthResDKIM
+  efa_authres_dkim_enabled 1
+endif
