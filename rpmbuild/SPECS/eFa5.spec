@@ -458,6 +458,9 @@ mkdir -p $RPM_BUILD_ROOT%{_sysconfdir}/eFa
 [ -f eFa/threatintel-feed.pub ] && mv eFa/threatintel-feed.pub $RPM_BUILD_ROOT%{_sysconfdir}/eFa/threatintel-feed.pub
 mkdir -p $RPM_BUILD_ROOT%{_sysconfdir}/mail/spamassassin
 [ -f eFa/EfaCommunityIntel.pm ] && mv eFa/EfaCommunityIntel.pm $RPM_BUILD_ROOT%{_sysconfdir}/mail/spamassassin/EfaCommunityIntel.pm
+[ -f eFa/z_efa_txrep_fix.cf ] && mv eFa/z_efa_txrep_fix.cf $RPM_BUILD_ROOT%{_sysconfdir}/mail/spamassassin/z_efa_txrep_fix.cf
+mkdir -p $RPM_BUILD_ROOT%{_datadir}/perl5/vendor_perl/Mail/SpamAssassin
+[ -f eFa/EfaSQLBasedAddrList.pm ] && mv eFa/EfaSQLBasedAddrList.pm $RPM_BUILD_ROOT%{_datadir}/perl5/vendor_perl/Mail/SpamAssassin/EfaSQLBasedAddrList.pm
 mkdir -p $RPM_BUILD_ROOT%{_localstatedir}/lib/efa-threatintel
 mkdir -p $RPM_BUILD_ROOT%{_localstatedir}/lib/efa-alerts
 
@@ -648,6 +651,8 @@ rm -rf $RPM_BUILD_ROOT
 %config(noreplace) %attr(0640, root, root) %{_sysconfdir}/eFa/firewall.conf.default
 %attr(0644, root, root) %{_sysconfdir}/eFa/threatintel-feed.pub
 %attr(0644, root, root) %{_sysconfdir}/mail/spamassassin/EfaCommunityIntel.pm
+%attr(0644, root, root) %{_sysconfdir}/mail/spamassassin/z_efa_txrep_fix.cf
+%attr(0644, root, root) %{_datadir}/perl5/vendor_perl/Mail/SpamAssassin/EfaSQLBasedAddrList.pm
 %dir %attr(0755, root, root) %{_localstatedir}/lib/efa-threatintel
 %dir %attr(0750, root, root) %{_localstatedir}/lib/efa-alerts
 %attr(0755, root, root) %{_sbindir}/eFa-Monitor-cron

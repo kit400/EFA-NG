@@ -226,11 +226,19 @@ function func_system-restore() {
                       /usr/bin/mysql -u root -p"$MYSQLROOTPWD" -e "UPDATE mysql.user SET Password=PASSWORD('$RESTOREDMARCSQLPWD') WHERE User='opendmarc';"
                       /usr/bin/mysql -u root -p"$MYSQLROOTPWD" -e "FLUSH PRIVILEGES;"
 
-                      # Ensure txrep table is present
-                      /usr/bin/mysql -u root -p"$MYSQLROOTPWD" sa_bayes -e "CREATE TABLE txrep (username varchar(100) NOT NULL default '', email varchar(255) NOT NULL default '', ip varchar(40) NOT NULL default '', count int(11) NOT NULL default '0', totscore float NOT NULL default '0', signedby varchar(255) NOT NULL default '', last_hit timestamp NOT NULL default CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,  PRIMARY KEY (username,email,signedby,ip), KEY last_hit (last_hit)) ENGINE=InnoDB;" >/dev/null 2>&1
-                      
+                      # Ensure txrep table is present (SpamAssassin 4.0 msgcount schema)
+                      /usr/bin/mysql -u root -p"$MYSQLROOTPWD" sa_bayes -e "CREATE TABLE IF NOT EXISTS txrep (username varchar(100) NOT NULL default '', email varchar(255) NOT NULL default '', ip varchar(40) NOT NULL default '', msgcount int(11) NOT NULL default '0', totscore float NOT NULL default '0', signedby varchar(255) NOT NULL default '', last_hit timestamp NOT NULL default CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (username,email,signedby,ip), KEY last_hit (last_hit)) ENGINE=InnoDB;" >/dev/null 2>&1
+
+                      # Migrate legacy 'count' column to 'msgcount' if present in older backup
+                      if /usr/bin/mysql -u root -p"$MYSQLROOTPWD" sa_bayes -e "SHOW COLUMNS FROM txrep LIKE 'count';" 2>/dev/null | grep -q '^count'; then
+                        /usr/bin/mysql -u root -p"$MYSQLROOTPWD" sa_bayes -e "ALTER TABLE txrep CHANGE COLUMN count msgcount int(11) NOT NULL DEFAULT 0;" >/dev/null 2>&1
+                      fi
+
                       # Ensure txrep table has last_hit field
                       /usr/bin/mysql -u root -p"$MYSQLROOTPWD" sa_bayes -e "ALTER TABLE txrep ADD last_hit timestamp NOT NULL default CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP; ALTER TABLE txrep ADD KEY last_hit (last_hit);" >/dev/null 2>&1
+
+                      # Sanitize corrupted/runaway TXREP rows (e.g. SpamAssassin 4.0.1 SQLBasedAddrList msgcount=1 bug)
+                      /usr/bin/mysql -u root -p"$MYSQLROOTPWD" sa_bayes -e "DELETE FROM txrep WHERE msgcount <= 0 OR ABS(totscore / GREATEST(msgcount, 1)) > 50 OR (msgcount = 1 AND ABS(totscore) > 40);" >/dev/null 2>&1 || true
 
                       # Make sure user in bayes db is postfix
                       /usr/bin/mysql -u root -p"$MYSQLROOTPWD" sa_bayes -e "UPDATE bayes_vars SET username = 'postfix' WHERE id = '1';" 

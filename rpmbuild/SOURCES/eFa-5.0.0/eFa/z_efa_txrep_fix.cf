@@ -1,0 +1,10 @@
+# EFA-NG Fix for SpamAssassin 4.0.1 TxRep SQLBasedAddrList Runaway Score Bug
+# Loaded alphabetically after mailscanner.cf (/etc/MailScanner/spamassassin.conf).
+# Uses Mail::SpamAssassin::EfaSQLBasedAddrList which fixes:
+#   - WELCOMELIST_OUT early-return on '0E0' (0 rows matched)
+#   - Atomic `msgcount = msgcount + 1` instead of overwriting `msgcount = 1`
+#   - Runaway score clamping (+/- 50.0 max)
+
+ifplugin Mail::SpamAssassin::Plugin::TxRep
+    txrep_factory Mail::SpamAssassin::EfaSQLBasedAddrList
+endif

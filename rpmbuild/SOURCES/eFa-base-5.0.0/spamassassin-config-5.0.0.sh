@@ -73,7 +73,7 @@ echo 'bayes_sql_override_username     postfix' >> /etc/MailScanner/spamassassin.
 
 echo '' >> /etc/MailScanner/spamassassin.conf
 echo 'ifplugin Mail::SpamAssassin::Plugin::TxRep' >> /etc/MailScanner/spamassassin.conf
-echo '    txrep_factory                   Mail::SpamAssassin::SQLBasedAddrList' >> /etc/MailScanner/spamassassin.conf
+echo '    txrep_factory                   Mail::SpamAssassin::EfaSQLBasedAddrList' >> /etc/MailScanner/spamassassin.conf
 #echo '    txrep_track_messages            0' >> /etc/MailScanner/spamassassin.conf
 echo '    user_awl_sql_override_username  postfix' >> /etc/MailScanner/spamassassin.conf
 echo '    user_awl_dsn                    DBI:mysql:sa_bayes:localhost' >> /etc/MailScanner/spamassassin.conf

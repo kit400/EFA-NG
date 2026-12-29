@@ -220,6 +220,38 @@ if [[ -f /usr/lib/systemd/system/efa-alerts-apply.path ]]; then
     systemctl enable --now efa-alerts-check.timer >/dev/null 2>&1 || true
 fi
 
+# Switch MailScanner SpamAssassin txrep_factory to EfaSQLBasedAddrList (fixes SA 4.0.1 runaway score bug)
+if [[ -f /etc/MailScanner/spamassassin.conf ]] && [[ -f /usr/share/perl5/vendor_perl/Mail/SpamAssassin/EfaSQLBasedAddrList.pm ]]; then
+    sed -i -E 's/^([[:space:]]*txrep_factory[[:space:]]+)Mail::SpamAssassin::SQLBasedAddrList([[:space:]]*)$/\1Mail::SpamAssassin::EfaSQLBasedAddrList\2/' /etc/MailScanner/spamassassin.conf
+fi
+
+# Sanitize corrupted/runaway TXREP rows (SpamAssassin 4.0.1 SQLBasedAddrList msgcount=1 bug)
+if command -v mysql >/dev/null 2>&1 && [[ -f /etc/eFa/SA-Config ]]; then
+    _sa_pwd=$(grep -m1 '^SAUSERSQLPWD:' /etc/eFa/SA-Config 2>/dev/null | cut -d: -f2-)
+    if [[ -n "$_sa_pwd" ]]; then
+        # Migrate legacy count->msgcount if an older eFa backup/migration restored it
+        if mysql --no-defaults -usa_user -p"$_sa_pwd" sa_bayes -e "SHOW COLUMNS FROM txrep LIKE 'count';" 2>/dev/null | grep -q '^count'; then
+            mysql sa_bayes -e "ALTER TABLE txrep CHANGE COLUMN count msgcount int(11) NOT NULL DEFAULT 0;" >/dev/null 2>&1 || true
+        fi
+        _bad_txrep=$(mysql --no-defaults -usa_user -p"$_sa_pwd" -sN sa_bayes -e "SELECT COUNT(*) FROM txrep WHERE msgcount <= 0 OR ABS(totscore / GREATEST(msgcount, 1)) > 50 OR (msgcount = 1 AND ABS(totscore) > 40);" 2>/dev/null || echo "0")
+        if [[ "${_bad_txrep:-0}" -gt 0 ]]; then
+            echo "Sanitizing $_bad_txrep corrupted/runaway TXREP entries in sa_bayes.txrep..."
+            mysql --no-defaults -usa_user -p"$_sa_pwd" sa_bayes -e "DELETE FROM txrep WHERE msgcount <= 0 OR ABS(totscore / GREATEST(msgcount, 1)) > 50 OR (msgcount = 1 AND ABS(totscore) > 40);" >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+# Ensure daily trim-txrep cron also guards against any corrupted runaway rows
+if [[ -f /etc/cron.daily/trim-txrep ]] && ! grep -q 'GREATEST(msgcount' /etc/cron.daily/trim-txrep; then
+    cat > /etc/cron.daily/trim-txrep << 'EOF'
+#!/bin/sh
+password=$(grep ^SAUSERSQLPWD /etc/eFa/SA-Config | awk -F':' '{print $2}')
+/usr/bin/mysql --no-defaults -usa_user -p"$password" -Dsa_bayes -e "DELETE FROM txrep WHERE last_hit <= (NOW() - INTERVAL 120 DAY) OR msgcount <= 0 OR ABS(totscore / GREATEST(msgcount, 1)) > 50;"
+exit 0
+EOF
+    chmod +x /etc/cron.daily/trim-txrep
+fi
+
 if [[ ! -e /etc/sysconfig/eFa-Daily-DMARC ]]; then
   echo 'SENDREPORTS="yes"' > /etc/sysconfig/eFa-Daily-DMARC
 fi
