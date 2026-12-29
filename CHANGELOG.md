@@ -5,6 +5,24 @@ All notable changes to the EFA-NG (Email Filter Appliance - Next Generation) pro
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.2.0] - 2026-12-29
+
+### Added
+- **Proactive Admin Alerting & Health Monitor (`eFa-Alerts`, `alerts.php`, `func_alerts`)**:
+  - **3 Multi-Channel Delivery Targets**:
+    - **Telegram Bot API**: supports Bot Token, Chat ID, optional Forum Topic / Thread ID, HTML formatting, and severity icons (`CRITICAL`, `WARNING`, `RESOLVED`, `UPDATE`).
+    - **Webhooks**: built-in payload presets for **Generic JSON**, **Slack**, **Discord**, and **Microsoft Teams**, with optional `Authorization` header and `X-EFA-Signature: sha256=...` HMAC signing.
+    - **Email**: sends clean alerts via local Postfix (`sendmail`) to one or more administrator addresses (e.g., `admin@example.com`).
+  - **6 Automated Health Checks (every 5 minutes via `efa-alerts-check.timer`)**:
+    - **Critical Services Watchdog**: monitors enabled systemd services (`postfix`, `mailscanner`, `msmilter`, `clamd@scan`, `mariadb`, `httpd`, `php-fpm`, `unbound`, `opendkim`, `opendmarc`, `dovecot`) plus `dccifd` when DCC is enabled (automatically ignores disabled optional services to prevent false alarms).
+    - **Postfix Mail Queue Monitor**: inspects `postqueue -j` for total queue backlog (Warning / Critical thresholds) and oldest deferred message age.
+    - **TLS Certificate Expiry Monitor**: auto-discovers Postfix SMTP, Apache HTTPS, and Let's Encrypt certificates and alerts before expiration (default `< 14` days warning, `< 5` days critical).
+    - **Spam & Virus Storm Detector**: tracks rolling 60-minute `maillog` volume against configurable count, spam percentage, 7-day baseline spike multiplier, and virus outbreak thresholds.
+    - **Disk Space Monitor**: watches `/`, `/var`, `/var/spool`, `/var/lib/mysql`, and `/tmp` partitions (`85%` warn / `95%` critical).
+    - **New EFA-NG Release Notifications**: cached check against `https://efa-ng.space.ua/version.json` with one-shot notification per new release.
+  - **Noise-Free Alerting & Security**: alert deduplication, separate Warning/Critical cooldown timers, automatic **`RESOLVED`** recovery notifications, ring-buffered alert history log (last 100 events), `0600 root:root` secret storage (`/etc/eFa/alerts.conf`, zero tokens exposed in status JSON), and SELinux-safe zero-`sudo` systemd `.path` bridge (`efa-alerts-apply.path`).
+  - **MailWatch-NG Admin UI & `eFa-Configure` CLI/TUI**: new **Admin Alerts & Health Monitor** page (`alerts.php`) with 6 live health KPI cards, one-click per-channel test buttons, discovered TLS certificate table, and alert history; plus menu item **`21) Admin Alerts & Monitoring`** in `eFa-Configure` (Modern, Classic, and TUI modes) with version-aware **`NEW`** (`6.2.0`) badges across child and parent navigation menus.
+
 ## [6.1.0] - 2026-12-28
 
 ### Added

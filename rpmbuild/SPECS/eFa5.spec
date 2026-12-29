@@ -17,11 +17,11 @@
 # along with this SPEC. If not, see <http://www.gnu.org/licenses/>.
 #-----------------------------------------------------------------------------#
 
-%define releasenum 2
+%define releasenum 1
 
 Name:      eFa
 Summary:   eFa Maintenance rpm
-Version: 6.1.0
+Version: 6.2.0
 Release:   %{releasenum}.eFa%{?dist}
 Group:     Applications/System
 URL:       https://efa-ng.space.ua
