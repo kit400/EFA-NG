@@ -5,6 +5,16 @@ All notable changes to the EFA-NG (Email Filter Appliance - Next Generation) pro
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.4.0] - 2026-12-30
+
+### Added
+- **Full Dark Theme & Automatic OS System Theme Detection (`theme-dark.css`, `js/theme.js`, `theme_pref.php`)**:
+  - **Automatic OS Detection & Live Switching (`Auto / Light / Dark`)**: Defaults to **`Auto (System)`**, following the operating system / browser `prefers-color-scheme: dark` preference automatically and updating live without reload when the OS switches themes. A synchronous `<head>` bootstrap script (`mw_theme_bootstrap_script()`) prevents any white-screen flash (zero-FOUC).
+  - **Quick Navbar Switcher & Cross-Device Profile Sync**: Added an Appearance dropdown (`🖥️ Auto (System)`, `☀️ Light`, `🌙 Dark`) right beside the notification bell in the top navigation bar, a floating theme toggle on the Login & Password Reset screens (`login.php`, `password_reset.php`), a live-preview theme selector in **My Settings** (`user_settings.php`, replacing the old "Coming Soon" placeholder), and unified 3-mode sync across Desktop and Mobile PWA (`mobile.php`) persisted in MariaDB (`user_preferences.theme`) and the `MW_THEME` cookie.
+  - **Complete UI Dark Coverage**: High-contrast Slate Dark styling across all 22 `style.css` sections (message log tables with dark-adapted semantic row tints for spam, high-spam, virus, allowlisted, blocklisted, and MCP messages; collapsible header & service status chips; navigation bar & dropdowns; Dashboard widgets & Core Services daemon cards; Quarantine monthly calendar; Filters & History; Reports sidebar, control bars, and legacy `bgcolor` tables; Message Operations footer bar & S/H/F/R badges; Allowlist/Blocklist & Rule Optimizer; Message Detail delivery flow; Login & Mobile prompt) plus all 24 modern inline-styled admin and report pages (`alerts.php`, `threat_intel.php`, `mysql_status.php`, `dnsbl.php`, `dcc.php`, `sasl.php`, `dmarc_analyzer.php`, and all `rep_*.php`).
+  - **Automatic Dark Mode for All Charts**: Global ECharts & Chart.js adapter in `js/theme.js` automatically restyles axes, gridlines, legends, tooltips, and translucent pie/donut slice borders across all 17 chart pages and updates live when toggling themes.
+  - Version-aware **`NEW`** (`6.4.0`) badges added to the top-bar Appearance switcher, User Menu, and **My Settings → Color Theme**.
+
 ## [6.3.0] - 2026-12-29
 
 ### Added
