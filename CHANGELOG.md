@@ -5,6 +5,26 @@ All notable changes to the EFA-NG (Email Filter Appliance - Next Generation) pro
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.5.0] - 2026-12-31
+
+### Added
+- **Online Theme Studio, Community Gallery & Per-User Safe Theme Installer (`themes.php`, `lib/custom_themes.inc.php`, `https://efa-ng.space.ua/themes`)**:
+  - **Online Visual Theme Studio (`/themes/studio`)**: Create custom MailWatch-NG themes starting from the **Dark** or **Light** base preset, customize 14 semantic color tokens, choose from 7 curated local OS font stacks and 4 border-radius profiles, preview Desktop and Mobile PWA layouts in real time with a live **WCAG 2.1 Contrast Guard**, fork/remix existing gallery themes, export `.efatheme.json`, or publish to the public gallery (signed in with a verified portal/forum account or anonymously with anti-spam rate limiting, honeypot, and moderator controls).
+  - **Community Theme Gallery & 5-Star Ratings (`/themes`)**: Browse 6 official starter themes (*EFA Midnight Slate*, *Nordic Frost*, *Emerald SecOps*, *Obsidian Violet*, *Warm Paper Light*, *Ocean Daylight*) and community creations, filter by Light/Dark base, search by name or author, sort by Top Rated / Most Downloaded / Newest, and rate themes (1–5 ★) with anti-abuse vote deduplication.
+  - **Per-User Personal Theme Manager in MailWatch-NG (`themes.php`)**: Every authenticated MailWatch-NG user can privately install and manage up to 12 custom themes (`user_custom_themes` table, zero filesystem writes) directly from the official `efa-ng.space.ua` gallery in 1 click or 100% offline via `.efatheme.json` upload/paste, switch themes from the top-bar Appearance dropdown or **My Settings**, export installed themes, or recover instantly with `?theme=reset`.
+  - **Security-First Zero-CSS-Injection Architecture**: Themes contain strictly validated JSON design tokens only (`schema_version: 1`, max 8–16 KB, strict `#RRGGBB` hex regex, hardcoded local font/radius allowlists, zero raw CSS, zero `@import`, zero `url()`, zero external font CDNs, zero JS). MailWatch-NG enforces SSRF-hardened HTTPS-only fetches pinned to `https://efa-ng.space.ua/api/v1/themes` (no redirects, strict TLS, SHA-256 integrity verification) and compiles CSS custom properties deterministically locally.
+  - Version-aware **`NEW`** (`6.5.0`) badges added to the top-bar Appearance switcher, User Menu, **Themes & Gallery**, and **My Settings**.
+- **Native Transparent Dark-Mode Brand Logo (`images/mailwatch-logo-dark.png`, `mw_logo_img_html()`)**: Automatically swaps to a crisp transparent light-text EFA-NG logo in Dark Mode across the expanded header, Login, and Password Reset pages with zero flicker.
+
+### Fixed
+- **Message Detail (`detail.php`) DMARC Button Rendering**: Fixed premature HTML wrapping before `htmlspecialchars(decode_header(...))` that caused the **Analyze DMARC Report** button to display as escaped raw HTML in DMARC report subjects.
+- **Dark Theme Polish Across Core & Legacy Views (`theme-dark.css`)**:
+  - Improved text contrast, subtle row dividers, dark-native status badges (`YES`/`NO`), and **Top Virus** highlight inside expanded header cards (*Status*, *Disk Space & Queues*, *Today's Totals*, *Go to message*).
+  - Styled left label column (`td.heading-w175`), **Delivery Flow & Analysis** container (`.msg-header-container`, `.msg-header-tabs`, inline `<code>` IP badges, inactive `Raw Headers` tab), and `SPF`/`DKIM` `with IP` / `with domain` labels in `detail.php`.
+  - Fixed alternating white zebra rows on `user_manager.php` and all `dbtable()` tables (`.table-background:nth-child(even)`).
+  - Fixed inactive announcement rows, type pills, and text contrast in `system_notifications.php`.
+  - Styled the **Software Versions & Update Check** banner card (`.version-update-card`), upgrade instructions box, `#btnCheckUpdates` button, and version cells in `sf_version.php`.
+
 ## [6.4.0] - 2026-12-30
 
 ### Added
