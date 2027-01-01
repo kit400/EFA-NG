@@ -5,6 +5,26 @@ All notable changes to the EFA-NG (Email Filter Appliance - Next Generation) pro
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.6.0] - 2027-01-01
+
+### Added
+- **Favorite Tools & Personal `★ My Tools` Navigation Menu (`other.php`, `lib/favorite_tools.inc.php`, `favorite_tools.php`)**:
+  - **1-Click Pinning in Tools & Links (`other.php`)**: Administrators and users can now star (`☆`/`★`) any available tool in **Tools & Links** to pin up to 20 favorite tools per user (persisted in MariaDB `user_preferences.favorite_tools` with automatic schema migration and strict role-based filtering).
+  - **Instant `★ My Tools` Main Navbar Dropdown**: Pinned tools immediately appear in a dedicated **`★ My Tools`** dropdown in the top navigation bar with live item counter, active page highlight, inline `✕` unpinning, and real-time synchronization without reloading the page.
+  - Version-aware **`NEW`** (`6.6.0`) badges added to **`★ My Tools`**, **Tools & Links**, the **Tools** section header, and the top-bar Admin Gear ⚙️ menu.
+
+### Fixed
+- **MySQL / MariaDB Tuning Override Filename (`mysql_status.php`, `mysql_tuner.inc.php`)**:
+  - Changed the recommended MariaDB drop-in config path from `/etc/my.cnf.d/99-efa-tuning.cnf` to `/etc/my.cnf.d/zz-efa-tuning.cnf`. Because MariaDB loads `/etc/my.cnf.d/*.cnf` in ASCII order, `99-*` (`'9'` = 57) loaded *before* `mariadb-server.cnf` (`'m'` = 109), causing server defaults (`tmp_table_size`, `max_heap_table_size`, etc.) to override custom tuning on restart. Using `zz-efa-tuning.cnf` guarantees tuning directives load last and persist across restarts.
+- **Full Custom Theme CSS Variable Coverage & Dynamic ECharts Legend Auto-Hook (`theme-dark.css`, `lib/custom_themes.inc.php`, `js/theme.js`)**:
+  - Replaced remaining hardcoded Slate dark hex backgrounds in `theme-dark.css` with semantic CSS custom properties (`--dm-bg`, `--dm-surface`, `--dm-surface-2`, `--dm-surface-zebra`, `--dm-input-bg`) and added `mw_hex_mix()` zebra-stripe derivation in `custom_themes.inc.php`, ensuring custom themes (such as *Nordic Frost* and community palettes) recolor Dashboard KPI cards, tab buttons, and tables uniformly.
+  - Upgraded `js/theme.js` to read live CSS custom properties and hook `echarts.init` + `setOption` + `MutationObserver`, fixing invisible legends on dynamically loaded AJAX Dashboard charts.
+- **Dark & Custom Theme Contrast Polish (`theme-dark.css`)**:
+  - Improved contrast and button styling for sidebar **Filter History** cards (`.history-item-summary`, Apply/Save buttons).
+  - Fixed avatar preset labels (`.preset-name`, `.preview-caption`, `.avatar-preset-label.is-selected`) and disabled inputs in **My Settings** (`user_settings.php`).
+  - Styled inline light panels, score labels, Anti-Poisoning list, IP lookup result boxes, and Node UUID badges in **Community Threat Intelligence** (`threat_intel.php`).
+  - Styled hero banner, toolbar, file/search inputs, `.dmarc-pill-*` badges, and the bottom merge-selection footer bar in **DMARC Analyzer** (`dmarc_analyzer.php`).
+
 ## [6.5.0] - 2026-12-31
 
 ### Added
